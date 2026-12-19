@@ -1225,6 +1225,8 @@ COACH_SYSTEM = (
 
 COACH_ACTION_ROUTES = {"/app/debts", "/app/budgets", "/app/goals", "/app/investments", "/app/emergency",
                        "/app/expenses", "/app/networth", "/app/learn", "/app/tax", "/app/recap", "/app/actions"}
+COACH_PROMPT_HISTORY = 8     # newest messages of the session sent to Gemini
+COACH_HISTORY_LIMIT = 200    # newest messages returned by /coach/history
 
 def _parse_coach_actions(text: str):
     m = re.search(r"ACTIONS:\s*(\[.*\])", text, re.S)
@@ -1236,7 +1238,13 @@ def _parse_coach_actions(text: str):
                     actions.append({"label": str(a["label"])[:60], "route": a["route"]})
         except Exception:
             pass
-        text = text[:m.start()].rstrip().rstrip("`").rstrip()
+        cut = m.start()
+    else:
+        # The ACTIONS line is internal. If it has no complete [...] (e.g. the reply was cut off
+        # at maxOutputTokens, or the JSON never started), drop it rather than show it as prose.
+        cut = text.rfind("ACTIONS:")
+    if cut >= 0:
+        text = text[:cut].rstrip().rstrip("`").rstrip()
     return text, actions
 
 async def _coach_context(user: dict) -> str:
@@ -1280,15 +1288,18 @@ async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
         "at": now_iso()
     })
 
-    # Load recent conversation
+    # Load the newest messages (including the one just saved), then put them back in
+    # chronological order. Sorting oldest-first with a cap returned the OLDEST messages,
+    # so once a session passed the cap the latest question was missing from the prompt.
     hist = await db.coach_messages.find(
         {"user_id": user["id"], "session_id": body.session_id},
         {"_id": 0}
-    ).sort("at", 1).to_list(20)
+    ).sort("at", -1).to_list(COACH_PROMPT_HISTORY)
+    hist.reverse()
 
     convo = "\n".join(
         f"{m['role'].upper()}: {m['text']}"
-        for m in hist[-8:]
+        for m in hist
     )
 
     # Build user's live financial context
@@ -1307,12 +1318,15 @@ async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
         + "Respond to the latest USER message as Nugvio Coach."
     )
 
-    reply = "I'm here — ask me anything about money."
+    fallback = "I'm here — ask me anything about money."
+    reply = fallback
     actions = []
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
-    if gemini_key:
+    if not gemini_key:
+        logging.warning("Coach: GEMINI_API_KEY is not set; sending the fallback reply")
+    else:
         try:
             payload = {
                 "system_instruction": {
@@ -1349,15 +1363,26 @@ async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
             response.raise_for_status()
             result = response.json()
 
-            reply = (
+            text = (
                 result.get("candidates", [{}])[0]
                 .get("content", {})
                 .get("parts", [{}])[0]
                 .get("text", "")
                 .strip()
-            ) or reply
+            )
+            if not text:
+                # Log only Gemini's reason codes: never the prompt, reply or user data.
+                cand = (result.get("candidates") or [{}])[0]
+                logging.warning(
+                    "Coach: Gemini returned no text (finishReason=%s, blockReason=%s)",
+                    cand.get("finishReason"), (result.get("promptFeedback") or {}).get("blockReason"))
+            reply = text or reply
 
             reply, actions = _parse_coach_actions(reply)
+            if not reply:
+                # Only an ACTIONS block came back: nothing to show, so use the fallback.
+                logging.warning("Coach: Gemini reply had no text before the ACTIONS line")
+                reply, actions = fallback, []
 
         except Exception as e:
             logging.exception(f"Coach Gemini failed: {e}")
@@ -1378,9 +1403,11 @@ async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
     return {"reply": reply, "actions": actions}
 @api.get("/coach/history")
 async def coach_history(session_id: str, user: dict = Depends(get_current_user)):
+    # Newest messages first (so the cap keeps the latest), returned oldest-first as before.
     msgs = await db.coach_messages.find(
         {"user_id": user["id"], "session_id": session_id}, {"_id": 0}
-    ).sort("at", 1).to_list(200)
+    ).sort("at", -1).to_list(COACH_HISTORY_LIMIT)
+    msgs.reverse()
     return msgs
 
 # ------------------ GOAL PACE / AUTOPILOT ------------------

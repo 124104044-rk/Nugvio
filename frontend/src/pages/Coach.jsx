@@ -11,6 +11,10 @@ const STATIC_SUGGESTIONS = [
   "What should I do first this month?",
 ];
 
+export const COACH_TIMEOUT_MS = 120000;
+export const COACH_ERROR_TEXT =
+  "I'm having trouble connecting to your AI Coach right now. Your financial data is safe. Please try again in a moment.";
+
 export default function Coach() {
   const nav = useNavigate();
   const [msgs, setMsgs] = useState([]);
@@ -36,8 +40,11 @@ export default function Coach() {
   })(); }, []);
 
   useEffect(() => { (async () => {
-    const { data } = await api.get(`/coach/history?session_id=${sid}`);
-    setMsgs(data);
+    // If history can't load, keep the page usable: the user can still start chatting.
+    try {
+      const { data } = await api.get(`/coach/history?session_id=${sid}`);
+      if (Array.isArray(data)) setMsgs(data);
+    } catch {}
   })(); }, [sid]);
 
   useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [msgs, busy]);
@@ -49,10 +56,12 @@ export default function Coach() {
     setMsgs(m => [...m, { id: 'u'+Date.now(), role: 'user', text }]);
     setBusy(true);
     try {
-      const { data } = await api.post("/coach/chat", { session_id: sid, text });
+      // Coach-only timeout, above the backend's own Gemini timeout, so a stalled request
+      // always ends in the error path below instead of "thinking…" forever.
+      const { data } = await api.post("/coach/chat", { session_id: sid, text }, { timeout: COACH_TIMEOUT_MS });
       setMsgs(m => [...m, { id: 'c'+Date.now(), role: 'coach', text: data.reply, actions: data.actions }]);
     } catch {
-      setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', text: "Something went wrong. Please retry." }]);
+      setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', text: COACH_ERROR_TEXT }]);
     } finally { setBusy(false); }
   };
 
