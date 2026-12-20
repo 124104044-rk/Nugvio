@@ -59,16 +59,19 @@ def test_normal_amounts_still_accepted(client):
     assert _post(c, h, "/api/budgets", '{"category": "Food", "monthly_limit": 5000}').status_code == 200
 
 
-def test_ordinary_422_body_unchanged(client):
+def test_ordinary_422_keeps_type_loc_msg_ctx_but_not_input(client):
     c, h = client
     r = _post(c, h, "/api/expenses", '{"description": "x", "amount": 0}')
     assert r.status_code == 422
     err = r.json()["detail"][0]
-    assert err["loc"] == ["body", "amount"] and err["type"] == "greater_than" and err["input"] == 0
+    assert err["loc"] == ["body", "amount"] and err["type"] == "greater_than"
+    assert err["msg"] and err["ctx"] == {"gt": 0}
+    assert "input" not in err and "url" not in err
 
 
-def test_rejected_infinity_is_echoed_as_string(client):
+def test_rejected_infinity_is_not_echoed(client):
     c, h = client
     r = _post(c, h, "/api/expenses", '{"description": "x", "amount": Infinity}')
     assert r.status_code == 422
-    assert r.json()["detail"][0]["input"] == "inf"
+    err = r.json()["detail"][0]
+    assert err["loc"] == ["body", "amount"] and "input" not in err

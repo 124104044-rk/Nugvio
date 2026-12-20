@@ -17,13 +17,12 @@ import httpx
 from typing import List, Optional, Literal
 from datetime import datetime, timezone, timedelta
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
-from fastapi.encoders import jsonable_encoder
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, Field, EmailStr, ConfigDict
+from pydantic import BaseModel, Field, EmailStr, ConfigDict, field_validator
 
 # LLM
 
@@ -42,17 +41,70 @@ app = FastAPI(title="Nugvio API")
 api = APIRouter(prefix="/api")
 
 
+# ------------------ NUMERIC LIMITS ------------------
+# Semantic upper bounds for user-entered numbers. Each one also rejects NaN/Infinity.
+MAX_RUPEES = 1_000_000_000      # ₹100 crore: ceiling for any single rupee amount or per-unit price
+MAX_UNITS = 1_000_000_000       # 100 crore units: ceiling for a holding's quantity
+MAX_APR_PCT = 200               # annual interest %, covers high-cost app loans
+MAX_RETURN_PCT = 40             # expected SIP return %, same as the existing SIPIn bound
+
+
+def _has_non_finite(obj) -> bool:
+    """True if obj (or any value nested in its dicts/lists/tuples) is a NaN or ±Infinity float.
+    Iterative, so deeply nested input cannot exhaust the recursion limit."""
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                return True
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+class StoredDataError(Exception):
+    """A stored record holds a value that makes a calculation NaN/Infinity (legacy data)."""
+
+
+def _require_finite(*values):
+    if any(_has_non_finite(v) for v in values):
+        raise StoredDataError("non-finite value in stored financial data")
+
+
+@app.exception_handler(StoredDataError)
+async def _stored_data_error(request: Request, exc: StoredDataError):
+    # No values and no user data are logged, only the route.
+    logging.getLogger(__name__).warning("Non-finite stored data on %s", request.url.path)
+    return JSONResponse(status_code=409, content={
+        "detail": "Some saved amounts in your account are invalid. Edit or delete the affected entries and try again."})
+
+
+_SAFE_CTX_TYPES = (str, int, bool)
+
+
 @app.exception_handler(RequestValidationError)
 async def _validation_error(request: Request, exc: RequestValidationError):
-    # Same body as FastAPI's default 422, except a rejected Infinity/NaN input is echoed
-    # as a string: the raw float cannot be JSON-encoded and would turn the 422 into a 500.
+    # FastAPI's default 422 echoes the submitted `input` (which can be a password, or a
+    # NaN/Infinity that cannot be JSON-encoded and turns the 422 into a 500). Return only
+    # type, loc and msg, plus ctx when every ctx value is a plain, finite scalar.
     errors = []
     for err in exc.errors():
-        v = err.get("input")
-        if isinstance(v, float) and not math.isfinite(v):
-            err = {**err, "input": str(v)}
-        errors.append(err)
-    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+        out = {
+            "type": str(err.get("type", "")),
+            "loc": [p if isinstance(p, (str, int)) else str(p) for p in err.get("loc", ())],
+            "msg": str(err.get("msg", "")),
+        }
+        ctx = err.get("ctx")
+        if isinstance(ctx, dict):
+            safe = {k: v for k, v in ctx.items()
+                    if isinstance(v, _SAFE_CTX_TYPES) or (isinstance(v, float) and math.isfinite(v))}
+            if safe:
+                out["ctx"] = {str(k): v for k, v in safe.items()}
+        errors.append(out)
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 # ------------------ UTILS ------------------
 def now_utc() -> datetime:
@@ -152,14 +204,14 @@ class LoginIn(BaseModel):
 
 class ExpenseIn(FiniteModel):
     description: str
-    amount: float = Field(gt=0)
+    amount: float = Field(gt=0, le=MAX_RUPEES)
     category: Optional[str] = None
     date: Optional[str] = None  # ISO date
     type: Literal["expense", "income"] = "expense"
 
 class ExpenseUpdate(FiniteModel):
     description: Optional[str] = None
-    amount: Optional[float] = Field(default=None, gt=0)
+    amount: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
     category: Optional[str] = None
     date: Optional[str] = None
     type: Optional[Literal["expense", "income"]] = None
@@ -169,25 +221,33 @@ class MeUpdate(BaseModel):
     currency: Optional[Literal["INR", "USD", "EUR", "GBP"]] = None
     notif_prefs: Optional[dict] = None
 
+    @field_validator("notif_prefs")
+    @classmethod
+    def _prefs_finite(cls, v):
+        # Flexible dict kept as-is; only NaN/Infinity anywhere inside it is rejected.
+        if v is not None and _has_non_finite(v):
+            raise ValueError("notif_prefs must not contain NaN or Infinity")
+        return v
+
 class BudgetIn(FiniteModel):
     category: str
-    monthly_limit: float = Field(gt=0)
+    monthly_limit: float = Field(gt=0, le=MAX_RUPEES)
 
 class GoalIn(FiniteModel):
     title: str
-    target_amount: float = Field(gt=0)
+    target_amount: float = Field(gt=0, le=MAX_RUPEES)
     target_date: str  # YYYY-MM-DD
     icon: Optional[str] = "target"
-    saved_amount: Optional[float] = 0.0
+    saved_amount: Optional[float] = Field(default=0.0, ge=0, le=MAX_RUPEES)
 
 class GoalContribute(FiniteModel):
-    amount: float = Field(gt=0)
+    amount: float = Field(gt=0, le=MAX_RUPEES)
 
 class DebtIn(FiniteModel):
     name: str
-    balance: float = Field(gt=0)
-    apr: float = Field(ge=0)  # annual %
-    min_payment: float = Field(gt=0)
+    balance: float = Field(gt=0, le=MAX_RUPEES)
+    apr: float = Field(ge=0, le=MAX_APR_PCT)  # annual %
+    min_payment: float = Field(gt=0, le=MAX_RUPEES)
 
 class CoachMsgIn(BaseModel):
     session_id: str
@@ -198,19 +258,19 @@ class LessonCompleteIn(BaseModel):
     score: int = Field(ge=0, le=100)
 
 class TaxIn(FiniteModel):
-    annual_income: float = Field(ge=0)
+    annual_income: float = Field(ge=0, le=MAX_RUPEES)
     regime: Literal["new", "old"] = "new"
-    deductions_80c: float = Field(default=0, ge=0)
-    hra: float = Field(default=0, ge=0)
-    other_deductions: float = Field(default=0, ge=0)
+    deductions_80c: float = Field(default=0, ge=0, le=MAX_RUPEES)
+    hra: float = Field(default=0, ge=0, le=MAX_RUPEES)
+    other_deductions: float = Field(default=0, ge=0, le=MAX_RUPEES)
 
 class CategorizeIn(FiniteModel):
     description: str
-    amount: Optional[float] = None
+    amount: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)  # accepted but unused
 
 class RecurringIn(FiniteModel):
     name: str
-    amount: float = Field(gt=0)
+    amount: float = Field(gt=0, le=MAX_RUPEES)
     category: str
     frequency: Literal["daily", "weekly", "monthly"]
     next_due: str  # YYYY-MM-DD
@@ -218,42 +278,42 @@ class RecurringIn(FiniteModel):
 
 class RecurringUpdate(FiniteModel):
     active: Optional[bool] = None
-    amount: Optional[float] = None
+    amount: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
     next_due: Optional[str] = None
 
 class HoldingIn(FiniteModel):
     name: str
     kind: Literal["MF", "Stock", "Gold", "FD", "Bond", "Crypto"]
-    units: float = Field(gt=0)
-    avg_price: float = Field(gt=0)
-    current_price: float = Field(gt=0)
+    units: float = Field(gt=0, le=MAX_UNITS)
+    avg_price: float = Field(gt=0, le=MAX_RUPEES)  # per unit
+    current_price: float = Field(gt=0, le=MAX_RUPEES)  # per unit
 
 class HoldingUpdate(FiniteModel):
-    current_price: Optional[float] = None
-    units: Optional[float] = None
+    current_price: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
+    units: Optional[float] = Field(default=None, gt=0, le=MAX_UNITS)
 
 class SIPIn(FiniteModel):
     name: str
-    monthly_amount: float = Field(gt=0)
+    monthly_amount: float = Field(gt=0, le=MAX_RUPEES)
     start_date: str  # YYYY-MM-DD
-    expected_return: float = Field(ge=0, le=40)  # percent
+    expected_return: float = Field(ge=0, le=MAX_RETURN_PCT)  # percent
 
 class SIPUpdate(FiniteModel):
-    monthly_amount: Optional[float] = None
-    expected_return: Optional[float] = None
+    monthly_amount: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
+    expected_return: Optional[float] = Field(default=None, ge=0, le=MAX_RETURN_PCT)
     active: Optional[bool] = None
 
 class AssetIn(FiniteModel):
     name: str
     kind: Literal["Bank", "Savings", "Cash", "Other"]
-    value: float = Field(ge=0)
+    value: float = Field(ge=0, le=MAX_RUPEES)
 
 class AssetUpdate(FiniteModel):
     name: Optional[str] = None
-    value: Optional[float] = None
+    value: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)
 
 class GoalAutopilotIn(FiniteModel):
-    monthly_commit: Optional[float] = Field(default=None, ge=0)
+    monthly_commit: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)
     linked_sip_id: Optional[str] = None
 
 CATEGORIES = ["Food", "Travel", "Shopping", "Bills", "Healthcare", "Entertainment", "Rent", "Investments", "Other"]
@@ -403,7 +463,7 @@ async def add_expense(body: ExpenseIn, user: dict = Depends(get_current_user)):
     return doc
 
 @api.get("/expenses")
-async def list_expenses(user: dict = Depends(get_current_user), limit: int = 200,
+async def list_expenses(user: dict = Depends(get_current_user), limit: int = Query(200, ge=1, le=2000),
                         q: Optional[str] = None, type: Optional[str] = None,
                         category: Optional[str] = None,
                         date_from: Optional[str] = None, date_to: Optional[str] = None):
@@ -583,12 +643,13 @@ def _simulate_debts(debts: list, method: str = "avalanche", extra_payment: float
     }
 
 @api.get("/debts/strategy")
-async def debt_strategy(user: dict = Depends(get_current_user), method: str = "avalanche", extra_payment: float = 0.0):
+async def debt_strategy(user: dict = Depends(get_current_user), method: str = "avalanche",
+                        extra_payment: float = Query(0.0, ge=0, le=MAX_RUPEES)):
     debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     return _simulate_debts(debts, method, extra_payment)
 
 class DebtPayIn(FiniteModel):
-    amount: float = Field(gt=0)
+    amount: float = Field(gt=0, le=MAX_RUPEES)
 
 @api.post("/debts/{did}/pay")
 async def pay_debt(did: str, body: DebtPayIn, user: dict = Depends(get_current_user)):
@@ -658,6 +719,8 @@ async def _health_data(user: dict):
     total_saved = sum(g.get("saved_amount", 0) for g in goals)
     total_debt = sum(d["balance"] for d in debts)
     investment_spend = sum(e["amount"] for e in exps if e.get("category") == "Investments" and str(e.get("date", ""))[:7] == ym)
+    # Legacy records with NaN/Infinity (or sums that overflow) would make int() below raise.
+    _require_finite(month_spend, total_saved, total_debt, investment_spend)
 
     # Sub-scores (each out of 100)
     savings_rate = min(100, int((total_saved / max(1, month_spend + total_saved)) * 100))
@@ -965,7 +1028,7 @@ async def invest_summary(user: dict = Depends(get_current_user)):
     perf.sort(key=lambda x: x["pct"], reverse=True)
     best = perf[0] if perf else None
     worst = perf[-1] if perf and len(perf) > 1 else None
-    return {
+    result = {
         "invested": round(invested, 2),
         "current_value": round(current, 2),
         "gain": round(gain, 2),
@@ -977,6 +1040,8 @@ async def invest_summary(user: dict = Depends(get_current_user)):
         "holdings_count": len(holdings),
         "sips_count": sum(1 for s in sips if s.get("active", True)),
     }
+    _require_finite(result)
+    return result
 
 @api.get("/investments/holdings")
 async def list_holdings(user: dict = Depends(get_current_user)):
@@ -986,6 +1051,7 @@ async def list_holdings(user: dict = Depends(get_current_user)):
         h["current"] = round(h["units"] * h["current_price"], 2)
         h["gain"] = round(h["current"] - h["invested"], 2)
         h["gain_pct"] = round((h["gain"] / h["invested"] * 100) if h["invested"] else 0, 2)
+    _require_finite(rows)
     return rows
 
 @api.post("/investments/holdings")
@@ -1041,7 +1107,7 @@ async def del_sip(sid: str, user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 @api.get("/investments/projection")
-async def projection(user: dict = Depends(get_current_user), years: int = 10):
+async def projection(user: dict = Depends(get_current_user), years: int = Query(10, ge=1, le=50)):
     """Monthly compounding projection of all active SIPs combined."""
     sips = await db.sips.find({"user_id": user["id"], "active": True}, {"_id": 0}).to_list(50)
     total_monthly = sum(s["monthly_amount"] for s in sips)
@@ -1062,13 +1128,15 @@ async def projection(user: dict = Depends(get_current_user), years: int = 10):
                 "value": round(value, 2),
                 "gain": round(value - invested, 2),
             })
-    return {
+    result = {
         "monthly_sip": round(total_monthly, 2),
         "avg_return_pct": round(avg_return, 2),
         "series": series,
         "final_value": round(value, 2),
         "total_invested": round(invested, 2),
     }
+    _require_finite(result)
+    return result
 
 # ------------------ CASHFLOW PREDICT ------------------
 @api.get("/cashflow/predict")
@@ -1084,6 +1152,8 @@ async def cashflow_predict(user: dict = Depends(get_current_user)):
     forecast = []
     assets = await db.assets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     bank = sum(a["value"] for a in assets if a.get("kind") in ("Bank", "Cash", "Savings"))
+    # Checked before use: a NaN bank total would otherwise silently fall back to 30000.
+    _require_finite(total, bank)
     starting = bank if bank > 0 else 30000.0
     bal = starting
     warnings = []
@@ -1577,6 +1647,7 @@ async def networth(user: dict = Depends(get_current_user)):
     assets_total = manual_total + invest_value + goal_savings
     liabilities = [{"id": d["id"], "name": d["name"], "value": d["balance"], "apr": d.get("apr")} for d in debts]
     liab_total = sum(d["balance"] for d in debts)
+    _require_finite(invest_value, goal_savings, manual_total, liab_total)
     return {
         "assets": {"manual": assets, "auto": auto_assets, "total": round(assets_total, 2)},
         "liabilities": {"items": liabilities, "total": round(liab_total, 2)},
@@ -1828,7 +1899,8 @@ async def checkin_status(user: dict = Depends(get_current_user)):
 ALLOC_DISCLAIMER = "Educational guidance based on your own data — not registered investment advice. NugVio never moves money."
 
 @api.get("/allocate")
-async def allocate_money(user: dict = Depends(get_current_user), amount: Optional[float] = None):
+async def allocate_money(user: dict = Depends(get_current_user),
+                         amount: Optional[float] = Query(None, ge=0, le=MAX_RUPEES)):
     now = now_utc()
     ym = now.strftime("%Y-%m")
     exps = await db.expenses.find({"user_id": user["id"]}, {"_id": 0}).to_list(2000)
