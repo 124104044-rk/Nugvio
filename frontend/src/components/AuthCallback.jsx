@@ -30,7 +30,8 @@ export default function AuthCallback() {
         nav("/login", { replace: true });
       }
     })();
-  }, []);
+    // hasProcessed keeps this a single exchange even if these identities change later.
+  }, [location.hash, nav, setUser]);
 
   return (
     <div className="min-h-screen flex items-center justify-center text-[var(--ink-soft)]" data-testid="auth-callback">

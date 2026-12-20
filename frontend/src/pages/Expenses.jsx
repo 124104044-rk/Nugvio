@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { toast } from "sonner";
 import { Plus, Trash2, Sparkles, Pencil, Search, X } from "lucide-react";
@@ -26,7 +26,18 @@ export default function Expenses() {
 
   const [loaded, setLoaded] = useState(false);
 
-  const load = async (params = {}) => {
+  // Stable fetcher (uses only state setters), so the mount effect runs exactly once.
+  const fetchRows = useCallback(async (query) => {
+    try {
+      const { data } = await api.get(`/expenses?${query}`);
+      setRows(data);
+      setLoaded(true);
+    } catch (e) {
+      toast.error(apiErrorMessage(e, "Couldn't load your transactions. Please try again."));
+    }
+  }, []);
+
+  const load = (params = {}) => {
     const p = new URLSearchParams();
     if (params.q ?? q) p.set("q", params.q ?? q);
     const t = params.fType ?? fType;
@@ -34,15 +45,10 @@ export default function Expenses() {
     if (params.fCat ?? fCat) p.set("category", params.fCat ?? fCat);
     if (params.fFrom ?? fFrom) p.set("date_from", params.fFrom ?? fFrom);
     if (params.fTo ?? fTo) p.set("date_to", params.fTo ?? fTo);
-    try {
-      const { data } = await api.get(`/expenses?${p.toString()}`);
-      setRows(data);
-      setLoaded(true);
-    } catch (e) {
-      toast.error(apiErrorMessage(e, "Couldn't load your transactions. Please try again."));
-    }
+    return fetchRows(p.toString());
   };
-  useEffect(() => { load(); }, []);
+  // Initial filters are all empty, so the first request is unchanged: GET /expenses?
+  useEffect(() => { fetchRows(""); }, [fetchRows]);
 
   const onSearch = (v) => {
     setQ(v);

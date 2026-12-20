@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { inr } from "@/lib/currency";
 import { toast } from "sonner";
@@ -23,16 +23,17 @@ export default function Debts() {
     try { setRows((await api.get("/debts")).data); setLoaded(true); }
     catch (e) { toast.error(apiErrorMessage(e, "Couldn't load your debts. Please try again.")); }
   };
-  const loadStrategy = async () => {
+  const loadStrategy = useCallback(async () => {
     try {
       const { data } = await api.get(`/debts/strategy?method=${method}&extra_payment=${extra}`);
       setStrategy(data);
     } catch {
       // The payoff plan is secondary; the debt list and its error toast still work.
     }
-  };
+  }, [method, extra]);
   useEffect(() => { loadRows(); }, []);
-  useEffect(() => { loadStrategy(); }, [method, extra, rows.length]);
+  // Same triggers as before: method, extra (via loadStrategy) and rows.length.
+  useEffect(() => { loadStrategy(); }, [loadStrategy, rows.length]);
 
   const add = async (e) => {
     e.preventDefault();
