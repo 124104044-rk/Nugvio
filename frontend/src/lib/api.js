@@ -46,3 +46,15 @@ api.interceptors.response.use(
 
 export const LOGO_URL =
   "https://customer-assets.emergentagent.com/job_finpilot-preview-7/artifacts/fhhbnuvo_Screenshot%202026-07-15%20164528.png";
+
+// Human-readable message for a failed request: the server's string `detail`, the first
+// field message of a 422, or the caller's fallback (network errors, timeouts, 5xx).
+export const apiErrorMessage = (error, fallback = "Something went wrong. Please try again.") => {
+  const detail = error?.response?.data?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail) && detail[0]?.msg) {
+    const field = Array.isArray(detail[0].loc) ? detail[0].loc[detail[0].loc.length - 1] : "";
+    return `${field ? `${String(field).replace(/_/g, " ")}: ` : ""}${detail[0].msg}`;
+  }
+  return fallback;
+};

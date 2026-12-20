@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { api, apiErrorMessage } from "@/lib/api";
 import { inr } from "@/lib/currency";
 import { toast } from "sonner";
 import { Plus, Trash2, Target, Zap } from "lucide-react";
@@ -21,40 +21,62 @@ export default function Goals() {
   const [contribution, setContribution] = useState({});
   const [pilot, setPilot] = useState({});
 
+  const [loaded, setLoaded] = useState(false);
+
   const load = async () => {
-    const { data } = await api.get("/goals-autopilot");
-    setRows(data.goals); setSips(data.sips);
+    try {
+      const { data } = await api.get("/goals-autopilot");
+      setRows(data.goals || []); setSips(data.sips || []);
+      setLoaded(true);
+    } catch (e) {
+      toast.error(apiErrorMessage(e, "Couldn't load your goals. Please try again."));
+    }
   };
   useEffect(() => { load(); }, []);
 
   const add = async (e) => {
     e.preventDefault();
     if (!title || !tgt || !date) return;
-    await api.post("/goals", { title, target_amount: parseFloat(tgt), target_date: date });
-    setTitle(""); setTgt(""); setDate("");
-    toast.success("Goal added");
-    load();
+    try {
+      await api.post("/goals", { title, target_amount: parseFloat(tgt), target_date: date });
+      setTitle(""); setTgt(""); setDate("");
+      toast.success("Goal added");
+      load();
+    } catch (err) {
+      toast.error(apiErrorMessage(err, "Couldn't add the goal. Please try again."));
+    }
   };
 
   const contribute = async (id) => {
     const amt = parseFloat(contribution[id] || 0);
     if (!amt) return;
-    const { data } = await api.post(`/goals/${id}/contribute`, { amount: amt });
-    setContribution({ ...contribution, [id]: "" });
-    toast.success(`+${data.earned_points} NugPoints earned`);
-    load(); refresh();
+    try {
+      const { data } = await api.post(`/goals/${id}/contribute`, { amount: amt });
+      setContribution({ ...contribution, [id]: "" });
+      toast.success(`+${data.earned_points} NugPoints earned`);
+      load(); refresh();
+    } catch (e) {
+      toast.error(apiErrorMessage(e, "Couldn't add the contribution. Please try again."));
+    }
   };
 
-  const del = async (id) => { await api.delete(`/goals/${id}`); load(); };
+  const del = async (id) => {
+    try { await api.delete(`/goals/${id}`); load(); }
+    catch (e) { toast.error(apiErrorMessage(e, "Couldn't delete the goal. Please try again.")); }
+  };
 
   const saveAutopilot = async (g) => {
     const p = pilot[g.id] || {};
-    await api.patch(`/goals/${g.id}/autopilot`, {
-      monthly_commit: p.commit !== undefined ? (parseFloat(p.commit) || 0) : g.monthly_commit,
-      linked_sip_id: p.sip !== undefined ? p.sip : (g.linked_sip_id || ""),
-    });
-    toast.success("Autopilot updated");
-    load();
+    try {
+      await api.patch(`/goals/${g.id}/autopilot`, {
+        monthly_commit: p.commit !== undefined ? (parseFloat(p.commit) || 0) : g.monthly_commit,
+        linked_sip_id: p.sip !== undefined ? p.sip : (g.linked_sip_id || ""),
+      });
+      toast.success("Autopilot updated");
+      load();
+    } catch (e) {
+      toast.error(apiErrorMessage(e, "Couldn't update autopilot. Please try again."));
+    }
   };
 
   return (
@@ -141,7 +163,7 @@ export default function Goals() {
             </div>
           );
         })}
-        {rows.length===0 && <div className="card p-6 text-[var(--ink-soft)]">No goals yet. Add one above.</div>}
+        {loaded && rows.length===0 && <div className="card p-6 text-[var(--ink-soft)]">No goals yet. Add one above.</div>}
       </div>
     </div>
   );

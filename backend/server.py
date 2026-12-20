@@ -7,6 +7,7 @@ load_dotenv(ROOT_DIR / '.env')
 import os
 import re
 import json
+import math
 import uuid
 import logging
 import bcrypt
@@ -17,6 +18,8 @@ from typing import List, Optional, Literal
 from datetime import datetime, timezone, timedelta
 
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -37,6 +40,19 @@ db = client[os.environ["DB_NAME"]]
 
 app = FastAPI(title="Nugvio API")
 api = APIRouter(prefix="/api")
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    # Same body as FastAPI's default 422, except a rejected Infinity/NaN input is echoed
+    # as a string: the raw float cannot be JSON-encoded and would turn the 422 into a 500.
+    errors = []
+    for err in exc.errors():
+        v = err.get("input")
+        if isinstance(v, float) and not math.isfinite(v):
+            err = {**err, "input": str(v)}
+        errors.append(err)
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 # ------------------ UTILS ------------------
 def now_utc() -> datetime:
@@ -120,6 +136,11 @@ async def get_current_user(request: Request) -> dict:
     raise HTTPException(401, detail)
 
 # ------------------ MODELS ------------------
+class FiniteModel(BaseModel):
+    # Reject Infinity/NaN in numeric fields: such values serialise but break
+    # every later aggregate (health score, expense list) for that account.
+    model_config = ConfigDict(allow_inf_nan=False)
+
 class RegisterIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6)
@@ -129,14 +150,14 @@ class LoginIn(BaseModel):
     email: EmailStr
     password: str
 
-class ExpenseIn(BaseModel):
+class ExpenseIn(FiniteModel):
     description: str
     amount: float = Field(gt=0)
     category: Optional[str] = None
     date: Optional[str] = None  # ISO date
     type: Literal["expense", "income"] = "expense"
 
-class ExpenseUpdate(BaseModel):
+class ExpenseUpdate(FiniteModel):
     description: Optional[str] = None
     amount: Optional[float] = Field(default=None, gt=0)
     category: Optional[str] = None
@@ -148,21 +169,21 @@ class MeUpdate(BaseModel):
     currency: Optional[Literal["INR", "USD", "EUR", "GBP"]] = None
     notif_prefs: Optional[dict] = None
 
-class BudgetIn(BaseModel):
+class BudgetIn(FiniteModel):
     category: str
     monthly_limit: float = Field(gt=0)
 
-class GoalIn(BaseModel):
+class GoalIn(FiniteModel):
     title: str
     target_amount: float = Field(gt=0)
     target_date: str  # YYYY-MM-DD
     icon: Optional[str] = "target"
     saved_amount: Optional[float] = 0.0
 
-class GoalContribute(BaseModel):
+class GoalContribute(FiniteModel):
     amount: float = Field(gt=0)
 
-class DebtIn(BaseModel):
+class DebtIn(FiniteModel):
     name: str
     balance: float = Field(gt=0)
     apr: float = Field(ge=0)  # annual %
@@ -176,18 +197,18 @@ class LessonCompleteIn(BaseModel):
     lesson_id: str
     score: int = Field(ge=0, le=100)
 
-class TaxIn(BaseModel):
+class TaxIn(FiniteModel):
     annual_income: float = Field(ge=0)
     regime: Literal["new", "old"] = "new"
     deductions_80c: float = Field(default=0, ge=0)
     hra: float = Field(default=0, ge=0)
     other_deductions: float = Field(default=0, ge=0)
 
-class CategorizeIn(BaseModel):
+class CategorizeIn(FiniteModel):
     description: str
     amount: Optional[float] = None
 
-class RecurringIn(BaseModel):
+class RecurringIn(FiniteModel):
     name: str
     amount: float = Field(gt=0)
     category: str
@@ -195,43 +216,43 @@ class RecurringIn(BaseModel):
     next_due: str  # YYYY-MM-DD
     active: bool = True
 
-class RecurringUpdate(BaseModel):
+class RecurringUpdate(FiniteModel):
     active: Optional[bool] = None
     amount: Optional[float] = None
     next_due: Optional[str] = None
 
-class HoldingIn(BaseModel):
+class HoldingIn(FiniteModel):
     name: str
     kind: Literal["MF", "Stock", "Gold", "FD", "Bond", "Crypto"]
     units: float = Field(gt=0)
     avg_price: float = Field(gt=0)
     current_price: float = Field(gt=0)
 
-class HoldingUpdate(BaseModel):
+class HoldingUpdate(FiniteModel):
     current_price: Optional[float] = None
     units: Optional[float] = None
 
-class SIPIn(BaseModel):
+class SIPIn(FiniteModel):
     name: str
     monthly_amount: float = Field(gt=0)
     start_date: str  # YYYY-MM-DD
     expected_return: float = Field(ge=0, le=40)  # percent
 
-class SIPUpdate(BaseModel):
+class SIPUpdate(FiniteModel):
     monthly_amount: Optional[float] = None
     expected_return: Optional[float] = None
     active: Optional[bool] = None
 
-class AssetIn(BaseModel):
+class AssetIn(FiniteModel):
     name: str
     kind: Literal["Bank", "Savings", "Cash", "Other"]
     value: float = Field(ge=0)
 
-class AssetUpdate(BaseModel):
+class AssetUpdate(FiniteModel):
     name: Optional[str] = None
     value: Optional[float] = None
 
-class GoalAutopilotIn(BaseModel):
+class GoalAutopilotIn(FiniteModel):
     monthly_commit: Optional[float] = Field(default=None, ge=0)
     linked_sip_id: Optional[str] = None
 
@@ -566,7 +587,7 @@ async def debt_strategy(user: dict = Depends(get_current_user), method: str = "a
     debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     return _simulate_debts(debts, method, extra_payment)
 
-class DebtPayIn(BaseModel):
+class DebtPayIn(FiniteModel):
     amount: float = Field(gt=0)
 
 @api.post("/debts/{did}/pay")

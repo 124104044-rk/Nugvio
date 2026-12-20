@@ -1,5 +1,6 @@
 import { Link } from "react-router-dom";
 import { LOGO_URL } from "@/lib/api";
+import SebiDisclaimer from "@/components/SebiDisclaimer";
 import { Sparkles, ShieldCheck, Bot, Coins, ArrowRight, Zap, TrendingUp, Trophy } from "lucide-react";
 
 export default function Landing() {
@@ -211,6 +212,9 @@ export default function Landing() {
             <span>© 2026 NugVio · Nudge The Youth</span>
           </div>
           <div>Not a bank. Educational content only.</div>
+        </div>
+        <div className="max-w-7xl mx-auto px-6 pb-10 -mt-4">
+          <SebiDisclaimer />
         </div>
       </footer>
     </div>

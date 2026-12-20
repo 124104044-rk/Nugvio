@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
+import { inr } from "@/lib/currency";
 import { toast } from "sonner";
 import { Plus, Trash2, Play, Pause, Zap, CalendarDays } from "lucide-react";
 
@@ -79,7 +80,8 @@ export default function Recurring() {
         <button data-testid="rec-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center gap-2"><Plus size={16}/></button>
       </form>
 
-      <div className="card p-0 overflow-hidden" data-testid="recurring-list">
+      <div className="card p-0 overflow-x-auto" data-testid="recurring-list">
+        <div className="min-w-[720px]">
         <div className="grid grid-cols-12 gap-2 p-4 text-xs uppercase tracking-wider text-[var(--ink-soft)] font-semibold border-b border-[var(--border)]">
           <div className="col-span-3">Name</div>
           <div className="col-span-2">Category</div>
@@ -99,7 +101,7 @@ export default function Recurring() {
             </div>
             <div className="col-span-2 text-sm capitalize flex items-center gap-1"><CalendarDays size={14}/> {r.frequency}</div>
             <div className="col-span-2 text-sm">{r.next_due}</div>
-            <div className="col-span-1 text-right font-bold">₹{Math.round(r.amount)}</div>
+            <div className="col-span-1 text-right font-bold">{inr(r.amount)}</div>
             <div className="col-span-2 flex justify-end gap-1">
               <button data-testid={`rec-post-${r.id}`} onClick={()=>post(r.id)} disabled={!r.active} className="p-2 rounded-full hover:bg-slate-100" title="Post now"><Play size={16} color="#2563EB"/></button>
               <button data-testid={`rec-toggle-${r.id}`} onClick={()=>toggle(r)} className="p-2 rounded-full hover:bg-slate-100" title={r.active?"Pause":"Resume"}>
@@ -110,6 +112,7 @@ export default function Recurring() {
           </div>
         ))}
         {data.items.length===0 && <div className="p-6 text-[var(--ink-soft)]">No recurring transactions yet.</div>}
+        </div>
       </div>
     </div>
   );

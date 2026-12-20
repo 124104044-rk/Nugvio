@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { api, apiErrorMessage } from "@/lib/api";
 import { inr } from "@/lib/currency";
 import { toast } from "sonner";
 import { Plus, Trash2, Zap, PartyPopper } from "lucide-react";
@@ -18,10 +18,18 @@ export default function Debts() {
   const [payAmt, setPayAmt] = useState({});
   const [impact, setImpact] = useState(null);
 
-  const loadRows = async () => setRows((await api.get("/debts")).data);
+  const [loaded, setLoaded] = useState(false);
+  const loadRows = async () => {
+    try { setRows((await api.get("/debts")).data); setLoaded(true); }
+    catch (e) { toast.error(apiErrorMessage(e, "Couldn't load your debts. Please try again.")); }
+  };
   const loadStrategy = async () => {
-    const { data } = await api.get(`/debts/strategy?method=${method}&extra_payment=${extra}`);
-    setStrategy(data);
+    try {
+      const { data } = await api.get(`/debts/strategy?method=${method}&extra_payment=${extra}`);
+      setStrategy(data);
+    } catch {
+      // The payoff plan is secondary; the debt list and its error toast still work.
+    }
   };
   useEffect(() => { loadRows(); }, []);
   useEffect(() => { loadStrategy(); }, [method, extra, rows.length]);
@@ -29,12 +37,19 @@ export default function Debts() {
   const add = async (e) => {
     e.preventDefault();
     if (!name || !bal || !apr || !minp) return;
-    await api.post("/debts", { name, balance: parseFloat(bal), apr: parseFloat(apr), min_payment: parseFloat(minp) });
-    setName(""); setBal(""); setApr(""); setMinp("");
-    toast.success("Debt added");
-    loadRows();
+    try {
+      await api.post("/debts", { name, balance: parseFloat(bal), apr: parseFloat(apr), min_payment: parseFloat(minp) });
+      setName(""); setBal(""); setApr(""); setMinp("");
+      toast.success("Debt added");
+      loadRows();
+    } catch (err) {
+      toast.error(apiErrorMessage(err, "Couldn't add the debt. Please try again."));
+    }
   };
-  const del = async (id) => { await api.delete(`/debts/${id}`); loadRows(); };
+  const del = async (id) => {
+    try { await api.delete(`/debts/${id}`); loadRows(); }
+    catch (e) { toast.error(apiErrorMessage(e, "Couldn't delete the debt. Please try again.")); }
+  };
 
   const quickPay = async (d, amount) => {
     const amt = parseFloat(amount);
@@ -97,7 +112,7 @@ export default function Debts() {
               <div className="flex items-center justify-between">
                 <div>
                   <div className="font-semibold">{d.name} {d.balance <= 0 && <span className="text-xs font-bold px-2 py-0.5 rounded-full" style={{background:'#DCFCE7', color:'#166534'}}>Paid off</span>}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">{inr(d.balance)} · {d.apr}% APR · min ₹{d.min_payment}</div>
+                  <div className="text-xs text-[var(--ink-soft)]">{inr(d.balance)} · {d.apr}% APR · min {inr(d.min_payment)}</div>
                 </div>
                 <button onClick={()=>del(d.id)} data-testid={`debt-del-${d.id}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
               </div>
@@ -114,7 +129,7 @@ export default function Debts() {
               )}
             </div>
           ))}
-          {rows.length===0 && <div className="text-sm text-[var(--ink-soft)]">No debts. Cool.</div>}
+          {loaded && rows.length===0 && <div className="text-sm text-[var(--ink-soft)]">No debts. Cool.</div>}
         </div>
 
         <div className="card p-6" data-testid="debt-strategy">
@@ -140,7 +155,7 @@ export default function Debts() {
             </div>
           </div>
           <div>
-            <label className="text-xs text-[var(--ink-soft)]">Extra monthly payment: <b>₹{extra}</b></label>
+            <label className="text-xs text-[var(--ink-soft)]">Extra monthly payment: <b>{inr(extra)}</b></label>
             <input data-testid="extra-slider" type="range" min="0" max="10000" step="500" value={extra} onChange={e=>setExtra(parseInt(e.target.value))} className="w-full"/>
           </div>
           <div className="h-40 mt-3">

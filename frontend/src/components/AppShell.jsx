@@ -4,6 +4,7 @@ import { useAuth } from "@/lib/auth";
 import { LOGO_URL } from "@/lib/api";
 import BudgetAlertsBell from "@/components/BudgetAlertsBell";
 import StreakCheckin from "@/components/StreakCheckin";
+import SebiDisclaimer from "@/components/SebiDisclaimer";
 import { LayoutDashboard, Receipt, PiggyBank, Target, MessageCircle, TrendingDown, GraduationCap, Calculator, LineChart, Gift, LogOut, Repeat, TrendingUp, Sparkles, Landmark, ShieldCheck, CalendarRange, Settings, MoreHorizontal, X } from "lucide-react";
 
 const sections = [
@@ -100,6 +101,7 @@ export default function AppShell({ children }) {
             <BudgetAlertsBell />
           </div>
           {children}
+          <SebiDisclaimer className="mt-10 pt-4 border-t border-[var(--border)]" />
         </main>
       </div>
 

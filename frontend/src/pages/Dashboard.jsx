@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
+import { inr } from "@/lib/currency";
 import { useAuth } from "@/lib/auth";
 import { Bot, TrendingUp, ShieldAlert, Trophy, ArrowRight, Coins } from "lucide-react";
 import { RadialBarChart, RadialBar, PolarAngleAxis, ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip } from "recharts";
@@ -12,25 +13,41 @@ export default function Dashboard() {
   const [cashflow, setCashflow] = useState(null);
   const [goals, setGoals] = useState([]);
   const [expenses, setExpenses] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState([]);
 
-  useEffect(() => {
-    (async () => {
-      const [s, n, c, g, e] = await Promise.all([
-        api.get("/health-score/breakdown").then(r=>r.data),
-        api.get("/nudges").then(r=>r.data),
-        api.get("/cashflow/predict").then(r=>r.data),
-        api.get("/goals").then(r=>r.data),
-        api.get("/expenses?limit=6").then(r=>r.data),
-      ]);
-      setScore(s); setNudges(n); setCashflow(c); setGoals(g); setExpenses(e);
-    })();
+  // Each card loads independently: one failing call must not blank the whole page
+  // or make the other cards claim there is no data.
+  const load = useCallback(async () => {
+    setLoading(true);
+    const calls = [
+      ["score", "/health-score/breakdown", setScore],
+      ["nudges", "/nudges", (d) => setNudges(Array.isArray(d) ? d : [])],
+      ["cashflow", "/cashflow/predict", setCashflow],
+      ["goals", "/goals", (d) => setGoals(Array.isArray(d) ? d : [])],
+      ["expenses", "/expenses?limit=6", (d) => setExpenses(Array.isArray(d) ? d : [])],
+    ];
+    const results = await Promise.allSettled(calls.map(([, url]) => api.get(url)));
+    const bad = [];
+    results.forEach((r, i) => {
+      if (r.status === "fulfilled") calls[i][2](r.value.data);
+      else bad.push(calls[i][0]);
+    });
+    setFailed(bad);
+    setLoading(false);
   }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  // Text for a card with no rows: loading, failed, or genuinely empty.
+  const emptyText = (key, text) =>
+    loading ? "Loading…" : failed.includes(key) ? "Couldn't load this right now." : text;
 
   const toneClass = (t) => t==="danger"?"nudge-red":t==="warning"?"nudge-orange":t==="positive"?"nudge-green":"nudge-blue";
 
   return (
     <div className="space-y-6">
-      <div className="flex items-end justify-between">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="font-hand text-2xl" style={{color:'var(--coral)'}}>hey {user?.name?.split(' ')[0] || 'friend'} —</div>
           <h1 className="text-4xl font-bold tracking-tight">Here's your next move.</h1>
@@ -40,10 +57,17 @@ export default function Dashboard() {
         </div>
       </div>
 
+      {!loading && failed.length > 0 && (
+        <div className="card p-4 nudge-orange flex flex-wrap items-center justify-between gap-3" role="alert" data-testid="dash-load-error">
+          <div className="text-sm">Some of your dashboard couldn't load. Your data is safe — please try again.</div>
+          <button type="button" className="pill-btn btn-primary text-sm" onClick={load} data-testid="dash-retry">Retry</button>
+        </div>
+      )}
+
       {/* Top nudge banner */}
       {nudges[0] && (
         <div className={`card p-5 ${toneClass(nudges[0].tone)}`} data-testid="dash-top-nudge">
-          <div className="flex items-start gap-3">
+          <div className="flex flex-wrap items-start gap-3">
             <div className="p-2 rounded-full bg-white border border-[var(--border)]"><Bot size={20}/></div>
             <div className="flex-1">
               <div className="text-xs uppercase tracking-wider text-[var(--ink-soft)] font-semibold">Next best action</div>
@@ -73,6 +97,7 @@ export default function Dashboard() {
             </div>
             <div>
               <div className="text-6xl font-extrabold leading-none">{score?.overall ?? '–'}</div>
+              {!score && <div className="text-xs text-[var(--ink-soft)] mt-1">{emptyText("score", "")}</div>}
               <div className="text-sm text-[var(--ink-soft)] mt-1">out of 100 · next stop {score?.target ?? 80}</div>
               <div className="mt-3 space-y-1 text-sm">
                 {(score?.components ?? []).slice(0, 3).map(c => (
@@ -95,7 +120,7 @@ export default function Dashboard() {
         {/* Cash flow */}
         <div className="card p-6 col-span-12 md:col-span-4" data-testid="dash-cashflow">
           <div className="text-xs text-[var(--ink-soft)]">30-day cashflow forecast</div>
-          <div className="text-lg font-semibold">Avg daily spend ₹{Math.round(cashflow?.avg_daily_spend ?? 0)}</div>
+          <div className="text-lg font-semibold">{cashflow ? `Avg daily spend ${inr(cashflow.avg_daily_spend ?? 0)}` : emptyText("cashflow", "No spending data yet.")}</div>
           <div className="h-32 mt-2">
             <ResponsiveContainer>
               <AreaChart data={cashflow?.forecast ?? []}>
@@ -107,7 +132,7 @@ export default function Dashboard() {
                 </defs>
                 <XAxis dataKey="day" hide/>
                 <YAxis hide/>
-                <Tooltip formatter={(v)=>`₹${Math.round(v)}`} labelFormatter={(l)=>`Day ${l}`}/>
+                <Tooltip formatter={(v)=>inr(v)} labelFormatter={(l)=>`Day ${l}`}/>
                 <Area type="monotone" dataKey="balance" stroke="#2563EB" strokeWidth={2} fill="url(#g1)"/>
               </AreaChart>
             </ResponsiveContainer>
@@ -132,7 +157,7 @@ export default function Dashboard() {
                 <div className="text-sm text-[var(--ink-soft)]">{n.message}</div>
               </div>
             ))}
-            {nudges.length <= 1 && <div className="text-sm text-[var(--ink-soft)]">All quiet. Keep the discipline.</div>}
+            {nudges.length <= 1 && <div className="text-sm text-[var(--ink-soft)]">{emptyText("nudges", "All quiet. Keep the discipline.")}</div>}
           </div>
         </div>
 
@@ -149,10 +174,10 @@ export default function Dashboard() {
                   <div className="text-sm font-semibold">{e.description}</div>
                   <div className="text-xs text-[var(--ink-soft)]">{e.category} · {new Date(e.date).toLocaleDateString()}</div>
                 </div>
-                <div className="font-bold">₹{Math.round(e.amount)}</div>
+                <div className="font-bold">{inr(e.amount)}</div>
               </div>
             ))}
-            {expenses.length===0 && <div className="text-sm text-[var(--ink-soft)] py-3">No expenses yet — add one from the Expenses tab.</div>}
+            {expenses.length===0 && <div className="text-sm text-[var(--ink-soft)] py-3">{emptyText("expenses", "No expenses yet — add one from the Expenses tab.")}</div>}
           </div>
         </div>
 
@@ -169,14 +194,14 @@ export default function Dashboard() {
                 <div key={g.id} className="card p-4">
                   <div className="text-sm text-[var(--ink-soft)]">Goal</div>
                   <div className="font-semibold text-lg">{g.title}</div>
-                  <div className="text-xs text-[var(--ink-soft)] mt-1">₹{Math.round(g.saved_amount)} / ₹{Math.round(g.target_amount)}</div>
+                  <div className="text-xs text-[var(--ink-soft)] mt-1">{inr(g.saved_amount)} / {inr(g.target_amount)}</div>
                   <div className="mt-2 h-2 rounded-full bg-slate-100">
                     <div className="h-2 rounded-full" style={{width:`${pct}%`, background: pct>=70?'#16A34A':'#2563EB'}}/>
                   </div>
                 </div>
               );
             })}
-            {goals.length===0 && <div className="text-sm text-[var(--ink-soft)]">No goals yet.</div>}
+            {goals.length===0 && <div className="text-sm text-[var(--ink-soft)]">{emptyText("goals", "No goals yet.")}</div>}
           </div>
         </div>
       </div>

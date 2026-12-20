@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { api, apiErrorMessage } from "@/lib/api";
+import { inr } from "@/lib/currency";
 import { toast } from "sonner";
 import { Plus, Trash2, AlertTriangle } from "lucide-react";
 
@@ -11,23 +12,37 @@ export default function Budgets() {
   const [cat, setCat] = useState("Food");
   const [limit, setLimit] = useState("");
 
+  const [loaded, setLoaded] = useState(false);
+
   const load = async () => {
-    const [b, a] = await Promise.all([api.get("/budgets"), api.get("/budget-alerts")]);
-    setRows(b.data);
-    setAlerts(a.data.alerts || []);
+    try {
+      const [b, a] = await Promise.all([api.get("/budgets"), api.get("/budget-alerts")]);
+      setRows(b.data);
+      setAlerts(a.data.alerts || []);
+      setLoaded(true);
+    } catch (e) {
+      toast.error(apiErrorMessage(e, "Couldn't load your budgets. Please try again."));
+    }
   };
   useEffect(() => { load(); }, []);
 
   const add = async (e) => {
     e.preventDefault();
     if (!limit) return;
-    await api.post("/budgets", { category: cat, monthly_limit: parseFloat(limit) });
-    setLimit("");
-    toast.success("Budget saved");
-    load();
+    try {
+      await api.post("/budgets", { category: cat, monthly_limit: parseFloat(limit) });
+      setLimit("");
+      toast.success("Budget saved");
+      load();
+    } catch (err) {
+      toast.error(apiErrorMessage(err, "Couldn't save the budget. Please try again."));
+    }
   };
 
-  const del = async (c) => { await api.delete(`/budgets/${c}`); load(); };
+  const del = async (c) => {
+    try { await api.delete(`/budgets/${c}`); load(); }
+    catch (e) { toast.error(apiErrorMessage(e, "Couldn't delete the budget. Please try again.")); }
+  };
 
   const barColor = (pct) => pct >= 100 ? '#F43F5E' : pct >= 80 ? '#F97316' : '#2563EB';
 
@@ -74,7 +89,7 @@ export default function Budgets() {
               <div className="flex items-center justify-between">
                 <div>
                   <div className="font-semibold text-lg">{b.category}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">₹{Math.round(b.spent)} of ₹{Math.round(b.monthly_limit)}</div>
+                  <div className="text-xs text-[var(--ink-soft)]">{inr(b.spent)} of {inr(b.monthly_limit)}</div>
                 </div>
                 <button onClick={()=>del(b.category)} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
               </div>
@@ -87,7 +102,7 @@ export default function Budgets() {
             </div>
           );
         })}
-        {rows.length===0 && <div className="card p-6 text-[var(--ink-soft)]">No budgets yet. Add one above.</div>}
+        {loaded && rows.length===0 && <div className="card p-6 text-[var(--ink-soft)]">No budgets yet. Add one above.</div>}
       </div>
     </div>
   );
