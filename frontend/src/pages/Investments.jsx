@@ -183,7 +183,7 @@ export default function Investments() {
               <div key={h.id} className="grid grid-cols-12 gap-2 p-4 items-center border-b border-[var(--border)] animate-slide" style={{ animationDelay: `${i * 20}ms` }}>
                 <div className="col-span-3">
                   <div className="font-semibold">{h.name}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">{h.units} units @ ₹{h.avg_price}</div>
+                  <div className="text-xs text-[var(--ink-soft)]">{h.units} units @ ₹{Number(h.avg_price).toLocaleString("en-IN")}</div>
                 </div>
                 <div className="col-span-1"><span className="chip"><span className="tag-dot" style={{ background: KIND_COLOR[h.kind] || "#64748B" }} />{h.kind}</span></div>
                 <div className="col-span-2 text-right font-semibold">{inr(h.invested)}</div>

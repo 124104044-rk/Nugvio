@@ -1,5 +1,5 @@
-import { useEffect, useState, useRef } from "react";
-import { api } from "@/lib/api";
+import { useCallback, useEffect, useState, useRef } from "react";
+import { api, apiErrorMessage } from "@/lib/api";
 import { toast } from "sonner";
 import { Plus, Trash2, Sparkles, Pencil, Search, X } from "lucide-react";
 import { inr, sym } from "@/lib/currency";
@@ -24,7 +24,20 @@ export default function Expenses() {
   const [fTo, setFTo] = useState("");
   const debounce = useRef(null);
 
-  const load = async (params = {}) => {
+  const [loaded, setLoaded] = useState(false);
+
+  // Stable fetcher (uses only state setters), so the mount effect runs exactly once.
+  const fetchRows = useCallback(async (query) => {
+    try {
+      const { data } = await api.get(`/expenses?${query}`);
+      setRows(data);
+      setLoaded(true);
+    } catch (e) {
+      toast.error(apiErrorMessage(e, "Couldn't load your transactions. Please try again."));
+    }
+  }, []);
+
+  const load = (params = {}) => {
     const p = new URLSearchParams();
     if (params.q ?? q) p.set("q", params.q ?? q);
     const t = params.fType ?? fType;
@@ -32,10 +45,10 @@ export default function Expenses() {
     if (params.fCat ?? fCat) p.set("category", params.fCat ?? fCat);
     if (params.fFrom ?? fFrom) p.set("date_from", params.fFrom ?? fFrom);
     if (params.fTo ?? fTo) p.set("date_to", params.fTo ?? fTo);
-    const { data } = await api.get(`/expenses?${p.toString()}`);
-    setRows(data);
+    return fetchRows(p.toString());
   };
-  useEffect(() => { load(); }, []);
+  // Initial filters are all empty, so the first request is unchanged: GET /expenses?
+  useEffect(() => { fetchRows(""); }, [fetchRows]);
 
   const onSearch = (v) => {
     setQ(v);
@@ -98,8 +111,12 @@ export default function Expenses() {
   };
 
   const del = async (id) => {
-    await api.delete(`/expenses/${id}`);
-    load();
+    try {
+      await api.delete(`/expenses/${id}`);
+      load();
+    } catch (e) {
+      toast.error(apiErrorMessage(e, "Couldn't delete the transaction. Please try again."));
+    }
   };
 
   const hasFilters = q || fType !== "all" || fCat || fFrom || fTo;
@@ -191,7 +208,7 @@ export default function Expenses() {
             </div>
           );
         })}
-        {rows.length===0 && <div className="p-6 text-[var(--ink-soft)]">{hasFilters ? "No transactions match your filters." : "No transactions yet."}</div>}
+        {loaded && rows.length===0 && <div className="p-6 text-[var(--ink-soft)]">{hasFilters ? "No transactions match your filters." : "No transactions yet."}</div>}
       </div>
     </div>
   );

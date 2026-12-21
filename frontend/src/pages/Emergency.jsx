@@ -1,17 +1,21 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { inr } from "@/lib/currency";
 import { toast } from "sonner";
 import { ShieldCheck, ShieldAlert, Plus } from "lucide-react";
 
 
+const DEFAULT_MONTHS = 6;
+
 export default function Emergency() {
-  const [months, setMonths] = useState(6);
+  const [months, setMonths] = useState(DEFAULT_MONTHS);
   const [d, setD] = useState(null);
   const [amt, setAmt] = useState("");
 
-  const load = async (m = months) => setD((await api.get(`/emergency-fund?months=${m}`)).data);
-  useEffect(() => { load(); }, []);
+  // Stable fetcher (uses only the state setter), so the mount effect runs exactly once.
+  const fetchFund = useCallback(async (m) => setD((await api.get(`/emergency-fund?months=${m}`)).data), []);
+  const load = (m = months) => fetchFund(m);
+  useEffect(() => { fetchFund(DEFAULT_MONTHS); }, [fetchFund]);
 
   const setM = (m) => { setMonths(m); load(m); };
 
