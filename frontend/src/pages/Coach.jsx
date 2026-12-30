@@ -14,6 +14,19 @@ const STATIC_SUGGESTIONS = [
 export const COACH_TIMEOUT_MS = 120000;
 export const COACH_ERROR_TEXT =
   "I'm having trouble connecting to your AI Coach right now. Your financial data is safe. Please try again in a moment.";
+export const COACH_TIMEOUT_TEXT =
+  "Your AI Coach is taking too long to answer. Your financial data is safe. Please try again in a moment.";
+export const COACH_EMPTY_TEXT =
+  "I couldn't put an answer together that time. Please try asking again.";
+
+// Error kinds the backend marks as worth retrying (provider busy, timed out or unreachable).
+const RETRYABLE = new Set(["rate_limited", "unavailable", "network", "timeout", "empty", "truncated"]);
+
+// One id per question (8-64 of [A-Za-z0-9_-], as the backend requires). "Try again" resends the
+// same id, so the server replays an answer that finished late, or retries a failure in place,
+// instead of answering (and counting) the same question twice.
+export const newRequestId = () =>
+  "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 12).padEnd(10, "0");
 
 export default function Coach() {
   const nav = useNavigate();
@@ -49,19 +62,51 @@ export default function Coach() {
 
   useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [msgs, busy]);
 
-  const send = async (textArg) => {
-    const text = (textArg ?? input).trim();
+  // retryOf: the failed message being retried ({ id, retry: { text, requestId } }), if any.
+  const send = async (textArg, retryOf) => {
+    const text = (retryOf ? retryOf.retry.text : (textArg ?? input)).trim();
     if (!text || busy) return;
-    setInput("");
-    setMsgs(m => [...m, { id: 'u'+Date.now(), role: 'user', text }]);
+    const requestId = retryOf ? retryOf.retry.requestId : newRequestId();
+    const retry = { text, requestId };
+    if (retryOf) {
+      // Same question again: drop the old failure bubble, don't repeat the question.
+      setMsgs(m => m.filter(x => x.id !== retryOf.id));
+    } else {
+      setInput("");
+      setMsgs(m => [...m, { id: 'u'+Date.now(), role: 'user', text }]);
+    }
     setBusy(true);
     try {
       // Coach-only timeout, above the backend's own Gemini timeout, so a stalled request
       // always ends in the error path below instead of "thinking…" forever.
-      const { data } = await api.post("/coach/chat", { session_id: sid, text }, { timeout: COACH_TIMEOUT_MS });
-      setMsgs(m => [...m, { id: 'c'+Date.now(), role: 'coach', text: data.reply, actions: data.actions }]);
-    } catch {
-      setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', text: COACH_ERROR_TEXT }]);
+      const { data } = await api.post("/coach/chat", { session_id: sid, text, request_id: requestId },
+                                      { timeout: COACH_TIMEOUT_MS });
+      const reply = typeof data?.reply === "string" ? data.reply.trim() : "";
+      if (!reply) {
+        // An empty answer is a failure, not a reply.
+        setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', text: COACH_EMPTY_TEXT, error: "empty", retry }]);
+      } else if (data.error) {
+        // The backend answered with a classified failure (e.g. AI provider busy or misconfigured).
+        setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', text: reply, error: data.error,
+                              retry: RETRYABLE.has(data.error) ? retry : undefined }]);
+      } else {
+        setMsgs(m => [...m, { id: 'c'+Date.now(), role: 'coach', text: reply,
+                              actions: Array.isArray(data.actions) ? data.actions : [] }]);
+      }
+    } catch (err) {
+      // 401s are handled globally (logout). The daily allowance (429), "still being answered"
+      // (409) and "busy" (503) carry a user-facing reason; anything else gets generic text.
+      const status = err?.response?.status;
+      const detail = err?.response?.data?.detail;
+      const timedOut = err?.code === "ECONNABORTED" || err?.code === "ETIMEDOUT";
+      if ((status === 429 || status === 409 || status === 503) && typeof detail === "string" && detail) {
+        setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach',
+                              error: status === 429 ? "limit" : status === 409 ? "in_progress" : "busy",
+                              text: detail, retry: status === 429 ? undefined : retry }]);
+      } else {
+        setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', error: timedOut ? "timeout" : "request",
+                              text: timedOut ? COACH_TIMEOUT_TEXT : COACH_ERROR_TEXT, retry }]);
+      }
     } finally { setBusy(false); }
   };
 
@@ -94,7 +139,14 @@ export default function Coach() {
           <div key={m.id} className={`flex gap-3 ${m.role==='user' ? 'justify-end' : ''}`}>
             {m.role==='coach' && <div className="p-2 h-9 w-9 rounded-full bg-slate-100 flex items-center justify-center"><Bot size={16} color="#2563EB"/></div>}
             <div className={`max-w-[70%] p-4 rounded-2xl ${m.role==='user' ? 'bg-[var(--ink)] text-white rounded-br-sm' : 'bg-slate-50 border-l-4 border-[var(--orange)] rounded-bl-sm'}`}>
-              <div className="text-sm whitespace-pre-wrap leading-relaxed">{m.text}</div>
+              <div className="text-sm whitespace-pre-wrap leading-relaxed" data-testid={m.error ? "coach-error" : undefined}>{m.text}</div>
+              {m.role==='coach' && m.error && m.retry && (
+                <div className="mt-3">
+                  <button data-testid="coach-retry" disabled={busy} onClick={()=>send(undefined, m)} className="pill-btn btn-ghost text-xs">
+                    Try again
+                  </button>
+                </div>
+              )}
               {m.role==='coach' && m.actions?.length > 0 && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   {m.actions.map((a, i) => (

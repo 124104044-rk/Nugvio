@@ -22,7 +22,6 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from test_auth_startup import ORIGIN, _load_server  # noqa: E402
 
-FALLBACK = "I'm here — ask me anything about money."
 OFFLINE = "My brain is offline for a moment. Please try again in a bit."
 FAKE_KEY = "fake-gemini-key-not-real-123"
 SESSION = "s-test"
@@ -83,6 +82,14 @@ def coach(motor_limits, monkeypatch):
     server = _load_server(ORIGIN)
     gem = FakeGemini()
     monkeypatch.setattr(server.httpx, "AsyncClient", gem.client_class())
+    gem.sleeps = []
+
+    async def no_sleep(delay):   # retry backoff: recorded, not waited
+        gem.sleeps.append(delay)
+
+    monkeypatch.setattr(server, "_coach_sleep", no_sleep)
+    # These tests exercise prompts/history over many turns; the daily allowance has its own tests.
+    monkeypatch.setattr(server, "COACH_DAILY_LIMIT", 10_000)
     with TestClient(server.app) as c:
         tok = c.post("/api/auth/register", json={
             "name": "Fictional Tester", "email": "fictional.tester@example.com", "password": "Passw0rd!x",
@@ -195,55 +202,65 @@ def test_truncated_actions_never_reach_the_user(coach):
     server, c, h, gem, _ = coach
     gem.respond = lambda p: gem.text('Cut that spend.\nACTIONS: [{"label": "Pay', finishReason="MAX_TOKENS")
     r = _chat(c, h, "help").json()
-    assert r == {"reply": "Cut that spend.", "actions": []}
+    assert r == {"reply": "Cut that spend.\n\n" + server.COACH_ERROR_REPLIES["truncated_partial"],
+                 "actions": [], "error": "truncated"}
 
 
-def test_actions_only_reply_falls_back(coach):
+def test_actions_only_reply_is_an_empty_error(coach):
     server, c, h, gem, _ = coach
     gem.respond = lambda p: gem.text('ACTIONS: [{"label": "Go", "route": "/app/goals"}]')
-    assert _chat(c, h, "help").json() == {"reply": FALLBACK, "actions": []}
+    assert _chat(c, h, "help").json() == {"reply": server.COACH_ERROR_REPLIES["empty"], "actions": [], "error": "empty"}
 
 
 # ---------- Gemini failures and diagnostics ----------
 
-def test_missing_key_uses_fallback_and_logs_name_only(coach, monkeypatch, caplog):
+def test_missing_key_gives_setup_error_and_logs_name_only(coach, monkeypatch, caplog):
     server, c, h, gem, _ = coach
     monkeypatch.setenv("GEMINI_API_KEY", "  ")
     r = _chat(c, h, "hello there")
-    assert r.json() == {"reply": FALLBACK, "actions": []}
+    assert r.json() == {"reply": server.COACH_ERROR_REPLIES["config"], "actions": [], "error": "config"}
     assert gem.calls == []
     assert "GEMINI_API_KEY is not set" in caplog.text
 
 
-@pytest.mark.parametrize("body", [
-    {"candidates": [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS"}]},  # no parts
-    {"promptFeedback": {"blockReason": "SAFETY"}},                                  # no candidates
-    {"candidates": [{"content": {"parts": [{"text": "   "}]}}]},                    # blank text
+@pytest.mark.parametrize("body, kind", [
+    ({"candidates": [{"content": {"role": "model"}, "finishReason": "MAX_TOKENS"}]}, "truncated"),  # no parts
+    ({"candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}]}, "truncated"),    # empty parts
+    ({"promptFeedback": {"blockReason": "SAFETY"}}, "blocked"),                                    # no candidates
+    ({"candidates": [{"content": {}, "finishReason": "SAFETY"}]}, "blocked"),
+    ({"candidates": [{"content": {"parts": [{"text": "   "}]}}]}, "empty"),                       # blank text
+    ({"candidates": [{"content": {"parts": [{"text": "secret plan", "thought": True}]}}]}, "empty"),  # thoughts only
+    ({"candidates": []}, "empty"),
+    (["not", "an", "object"], "empty"),
 ])
-def test_empty_gemini_response_uses_fallback_and_logs_reason(coach, caplog, body):
+def test_empty_gemini_response_is_an_error_not_a_reply(coach, caplog, body, kind):
     server, c, h, gem, _ = coach
     gem.respond = lambda p: body
-    assert _chat(c, h, "PRIVATE QUESTION TEXT").json() == {"reply": FALLBACK, "actions": []}
+    r = _chat(c, h, "PRIVATE QUESTION TEXT").json()
+    assert r == {"reply": server.COACH_ERROR_REPLIES[kind], "actions": [], "error": kind}
+    assert len(gem.calls) == 1                     # not retried
     assert "Gemini returned no text" in caplog.text
     assert "PRIVATE QUESTION TEXT" not in caplog.text
 
 
-@pytest.mark.parametrize("failure", [
-    httpx.ReadTimeout("timed out"),
-    httpx.ConnectError("unreachable"),
-    (401, {"error": {"message": "API key not valid"}}),
-    (404, {"error": {"message": "model not found"}}),
-    (429, {"error": {"message": "quota exceeded"}}),
-    (500, {"error": {}}),
-    (200, ["not", "an", "object"]),
-    (200, {"candidates": []}),
+@pytest.mark.parametrize("failure, kind, calls", [
+    (httpx.ReadTimeout("timed out"), "timeout", 3),
+    (httpx.ConnectError("unreachable"), "network", 3),
+    ((401, {"error": {"message": "API key not valid", "status": "UNAUTHENTICATED"}}), "auth", 1),
+    ((403, {"error": {"message": "permission denied", "status": "PERMISSION_DENIED"}}), "auth", 1),
+    ((404, {"error": {"message": "model not found", "status": "NOT_FOUND"}}), "config", 1),
+    ((429, {"error": {"message": "quota exceeded", "status": "RESOURCE_EXHAUSTED"}}), "rate_limited", 3),
+    ((500, {"error": {}}), "unavailable", 3),
+    ((503, {"error": {"status": "UNAVAILABLE"}}), "unavailable", 3),
 ])
-def test_gemini_failures_use_offline_reply_without_leaking(coach, caplog, failure):
+def test_gemini_failures_are_classified_without_leaking(coach, caplog, failure, kind, calls):
     server, c, h, gem, _ = coach
     gem.respond = lambda p: failure
     r = _chat(c, h, "PRIVATE QUESTION TEXT")
     assert r.status_code == 200
-    assert r.json() == {"reply": OFFLINE, "actions": []}
+    assert r.json() == {"reply": server.COACH_ERROR_REPLIES[kind], "actions": [], "error": kind}
+    assert len(gem.calls) == calls                 # transient: bounded retries; permanent: none
+    assert gem.sleeps == [1.0, 2.0][:calls - 1]
     assert "Coach Gemini failed" in caplog.text
     for secret in (FAKE_KEY, "PRIVATE QUESTION TEXT", "fictional.tester@example.com", "Fictional Tester"):
         assert secret not in caplog.text

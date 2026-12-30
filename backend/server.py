@@ -8,7 +8,10 @@ import os
 import re
 import json
 import math
+import time
 import uuid
+import asyncio
+import email.utils
 import logging
 import bcrypt
 import jwt as pyjwt
@@ -22,6 +25,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel, Field, EmailStr, ConfigDict, field_validator
 
 # LLM
@@ -252,6 +256,10 @@ class DebtIn(FiniteModel):
 class CoachMsgIn(BaseModel):
     session_id: str
     text: str
+    # Client-made id for one question. A resend with the same id ("Try again") replays a stored
+    # answer, or retries a failed one in place, instead of creating a duplicate. Optional: older
+    # clients send none and every request is then a new question.
+    request_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
 
 class LessonCompleteIn(BaseModel):
     lesson_id: str
@@ -1304,10 +1312,11 @@ async def tax_estimate(body: TaxIn, user: dict = Depends(get_current_user)):
 # ------------------ AI COACH ------------------
 COACH_SYSTEM = (
     "You are Nugvio Coach — a friendly, plain-spoken AI financial coach for young Indians (18-30). "
-    "Rules: (1) Give clear, decisive answers in 2-4 short sentences. (2) Use ₹ and Indian context (SIP, PPF, NPS, HDFC, ICICI, Groww). "
-    "(3) NEVER recommend specific stocks or crypto. (4) Nudge users toward saving, budgeting, investing in index funds/SIPs, killing high-APR debt. "
+    "Rules: (1) Give clear, decisive answers in 2-4 short sentences. When the user asks you to analyse their finances or overall condition, give a short breakdown instead (at most 8 brief lines). (2) Use ₹ and Indian context (SIP, PPF, NPS, HDFC, ICICI, Groww). "
+    "(3) NEVER recommend buying or selling specific stocks, specific mutual fund schemes or crypto; talk about categories (e.g. index funds) only. (4) Nudge users toward saving, budgeting, investing in index funds/SIPs, killing high-APR debt. "
     "(5) Tone: like a smart friend — warm, honest, occasionally cheeky. No jargon. No disclaimers unless asked. "
-    "(6) You are given a LIVE FINANCIAL SNAPSHOT of this user. When their question touches money they actually have — spending, debts, goals, investments, emergency fund — ground your advice in those real numbers instead of generic advice. "
+    "(6) You are given a LIVE FINANCIAL SNAPSHOT of this user. When their question touches money they actually have — income, spending, budgets, debts/EMIs, goals, investments, emergency fund — ground your advice in those real numbers instead of generic advice, and show the figures you used. "
+    "Use ONLY numbers that appear in the snapshot or that you calculate from them. If the snapshot says a value is NOT RECORDED or UNAVAILABLE, say plainly that it can't be calculated and what the user could add in the app; never guess or invent a figure or a score. "
     "(7) After your reply, output ONE final line exactly in this format: ACTIONS: [{\"label\": \"...\", \"route\": \"...\"}] — 1 to 3 short tap-to-do buttons that let the user act on your advice inside the app. "
     "Allowed routes ONLY: /app/debts (debt payoff plan), /app/budgets, /app/goals, /app/investments (SIPs & portfolio), /app/emergency (emergency fund planner), /app/expenses, /app/networth, /app/learn (lessons), /app/tax, /app/recap. "
     "Labels must be specific and include amounts when possible, e.g. \"Pay ₹2,000 extra on HDFC card\". If no action fits, output ACTIONS: [] "
@@ -1338,55 +1347,778 @@ def _parse_coach_actions(text: str):
         text = text[:cut].rstrip().rstrip("`").rstrip()
     return text, actions
 
-async def _coach_context(user: dict) -> str:
-    hb = await health_breakdown(user=user)
-    ac = await action_center(user=user)
-    ef = await _emergency_stats(user)
-    nw = await networth(user=user)
-    inv = await invest_summary(user=user)
-    lines = [
-        f"Financial Health Score: {hb['overall']}/100 (next target {hb['target']}). Components: "
-        + ", ".join(f"{c['label']} {c['points']}/{c['max']}" for c in hb["components"]),
-    ]
-    t = hb["totals"]
-    ym = now_utc().strftime("%Y-%m")
-    exps = await db.expenses.find({"user_id": user["id"]}, {"_id": 0}).to_list(2000)
-    income_m = sum(e["amount"] for e in exps if e.get("type") == "income" and str(e.get("date", ""))[:7] == ym)
-    surplus = income_m - t["month_spend"]
-    lines.append(f"This month: income ₹{int(income_m)}, spend ₹{int(t['month_spend'])}, surplus ₹{int(surplus)}. Total goal savings ₹{int(t['total_saved'])}, total debt ₹{int(t['total_debt'])}.")
-    lines.append(f"Net worth ₹{int(nw['net_worth'])} (assets ₹{int(nw['assets']['total'])}, liabilities ₹{int(nw['liabilities']['total'])}).")
-    lines.append(f"Investments: current value ₹{int(inv['current_value'])} on ₹{int(inv['invested'])} invested, monthly SIP ₹{int(inv['monthly_sip'])} across {inv['sips_count']} active SIPs.")
-    lines.append(f"Emergency fund: ₹{int(ef['current'])} of recommended ₹{int(ef['recommended'])} ({ef['coverage_pct']}% covered).")
-    tops = [i for i in ac["insights"] if i["severity"] in ("high", "medium")][:4]
-    if tops:
-        lines.append("Top issues right now: " + " | ".join(f"[{i['severity']}] {i['title']} — {i['message']}" for i in tops))
-    wins = [i for i in ac["insights"] if i["severity"] == "win"][:2]
-    if wins:
-        lines.append("Recent wins: " + " | ".join(i["title"] for i in wins))
+
+# ---------- Coach financial snapshot ----------
+def _fin(v):
+    """A finite float from a stored amount, or None if it is missing, non-numeric, NaN or ±Infinity.
+    Accepts int/float, decimal.Decimal and BSON Decimal128; bool and strings are not amounts."""
+    if v is None or isinstance(v, (bool, str)):
+        return None
+    to_dec = getattr(v, "to_decimal", None)   # bson.Decimal128
+    if callable(to_dec):
+        v = to_dec()
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _inr(x: float) -> str:
+    """₹ with Indian digit grouping, rounded to the rupee: 125000 -> ₹1,25,000."""
+    n = int(round(abs(x)))
+    s = str(n)
+    if len(s) > 3:
+        head, groups = s[:-3], [s[-3:]]
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        s = ",".join(groups)
+    return ("-₹" if x < 0 and n else "₹") + s
+
+
+def _label(s, n: int = 40) -> str:
+    """A user-entered name, made single-line and short for the prompt."""
+    return " ".join(str(s or "").split())[:n] or "Unnamed"
+
+
+def _pct(part: float, whole: float) -> str:
+    return f"{part / whole * 100:.0f}%"
+
+
+async def _coach_snapshot(user: dict) -> str:
+    """A compact snapshot of THIS user's finances for the Coach prompt.
+
+    Every query is scoped to user["id"]. Each section is built on its own: a section that fails
+    or holds invalid stored values says UNAVAILABLE instead of dropping the whole snapshot.
+    A value with no records says NOT RECORDED, never ₹0. Entries with NaN/Infinity/non-numeric
+    amounts are left out and counted. No name, email or record ids are included, and nothing
+    here is logged except a failing section's name and exception type."""
+    uid = user["id"]
+    now = now_utc()
+    ym = now.strftime("%Y-%m")
+    last_ym = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    lines = [f"Current month: {ym} (day {now.day}; figures for this month are month-to-date). Amounts in INR."]
+    # income: None until cash flow loads; then a float, or "missing" when no income is recorded.
+    state = {"skipped": 0, "income": None, "cats": None}
+
+    def amt(v):
+        f = _fin(v)
+        if f is None:
+            state["skipped"] += 1
+        return f
+
+    async def section(name, build):
+        try:
+            out = await build()
+            lines.extend(out or [])
+        except Exception as e:
+            logging.warning("Coach snapshot: %s section unavailable (%s)", name, type(e).__name__)
+            lines.append(f"{name}: UNAVAILABLE (could not be loaded right now).")
+
+    async def cashflow():
+        exps = await db.expenses.find(
+            {"user_id": uid}, {"_id": 0, "amount": 1, "type": 1, "category": 1, "date": 1}).to_list(5000)
+        inc = {ym: [0.0, 0], last_ym: [0.0, 0]}
+        out_ = {ym: [0.0, 0], last_ym: [0.0, 0]}
+        cats = {}
+        any_spend = False
+        for e in exps:
+            is_inc = e.get("type") == "income"
+            any_spend = any_spend or not is_inc
+            month = str(e.get("date") or "")[:7]
+            if month not in inc:
+                continue
+            a = amt(e.get("amount"))
+            if a is None:
+                continue
+            bucket = inc if is_inc else out_
+            bucket[month][0] += a
+            bucket[month][1] += 1
+            if not is_inc and month == ym:
+                c = _label(e.get("category") or "Other", 30)
+                cats[c] = cats.get(c, 0.0) + a
+        state["cats"] = cats
+        res = []
+        for month, tag in ((ym, "This month"), (last_ym, "Last month")):
+            i_amt, i_n = inc[month]
+            s_amt, s_n = out_[month]
+            if month == last_ym and not i_n and not s_n:
+                res.append(f"{tag} ({month}): no income or expense entries recorded.")
+                continue
+            income_txt = f"income {_inr(i_amt)} ({i_n} entries)" if i_n else "income NOT RECORDED"
+            if s_n:
+                spend_txt = f"spending {_inr(s_amt)} ({s_n} entries)"
+            elif any_spend:
+                spend_txt = "spending ₹0 recorded"
+            else:
+                spend_txt = "spending NOT RECORDED (no expenses ever logged)"
+            line = f"{tag} ({month}): {income_txt}, {spend_txt}."
+            if not i_n:
+                line += " Surplus and cash-flow savings rate CANNOT BE CALCULATED (no income recorded)."
+            elif i_amt <= 0:
+                line += f" Surplus {_inr(i_amt - s_amt)}; cash-flow savings rate CANNOT BE CALCULATED (income is ₹0)."
+            else:
+                diff = i_amt - s_amt
+                line += (f" {'Surplus' if diff >= 0 else 'Deficit'} {_inr(abs(diff))}; "
+                         f"cash-flow savings rate {diff / i_amt * 100:.0f}% (surplus ÷ income).")
+            res.append(line)
+            if month == ym:
+                state["income"] = i_amt if i_n else "missing"
+        if cats:
+            total = sum(cats.values())
+            top = sorted(cats.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            if total > 0:
+                res.append("Top spending categories this month: "
+                           + "; ".join(f"{c} {_inr(v)} ({_pct(v, total)})" for c, v in top) + ".")
+        return res
+
+    async def budgets():
+        rows = await db.budgets.find({"user_id": uid}, {"_id": 0, "category": 1, "monthly_limit": 1}).to_list(50)
+        if not rows:
+            return ["Budgets: none set."]
+        if state["cats"] is None:
+            return ["Budgets: UNAVAILABLE (spending could not be loaded)."]
+        parts, t_lim, t_spent = [], 0.0, 0.0
+        for b in rows:
+            lim = amt(b.get("monthly_limit"))
+            if lim is None or lim <= 0:
+                continue
+            cat = _label(b.get("category"), 30)
+            spent = state["cats"].get(cat, 0.0)
+            t_lim += lim
+            t_spent += spent
+            parts.append(f"{cat} {_inr(spent)} of {_inr(lim)} ({_pct(spent, lim)}{', OVER' if spent > lim else ''})")
+        if not parts:
+            return ["Budgets: UNAVAILABLE (stored limits are invalid)."]
+        return [f"Budgets this month: {'; '.join(parts[:10])}. Total {_inr(t_spent)} of {_inr(t_lim)} ({_pct(t_spent, t_lim)})."]
+
+    async def debts():
+        rows = await db.debts.find({"user_id": uid}, {"_id": 0, "name": 1, "balance": 1, "apr": 1, "min_payment": 1}).to_list(50)
+        if not rows:
+            return ["Debts/EMIs: none recorded in the app."]
+        parts, total, emi, emi_unknown, bad_balance = [], 0.0, 0.0, 0, 0
+        for d in rows:
+            bal = _fin(d.get("balance"))
+            if bal is None:
+                bad_balance += 1
+                continue
+            apr_raw, mp_raw = d.get("apr"), d.get("min_payment")
+            apr, mp = _fin(apr_raw), _fin(mp_raw)
+            total += bal
+            if mp is None:
+                emi_unknown += 1
+            else:
+                emi += mp
+            parts.append(f"{_label(d.get('name'))} {_inr(bal)}"
+                         + (f" at {apr:g}% APR" if apr is not None else
+                            ", APR not recorded" if apr_raw is None else ", APR INVALID in stored data")
+                         + (f", min payment/EMI {_inr(mp)}/month" if mp is not None else
+                            ", EMI not recorded" if mp_raw is None else ", EMI INVALID in stored data"))
+        if not parts:
+            return ["Debts/EMIs: UNAVAILABLE (stored balances are invalid)."]
+        res = [f"Debts: {'; '.join(parts[:8])}. Total debt {_inr(total)}; monthly min payments/EMIs {_inr(emi)}"
+               + (f" (only {len(parts) - emi_unknown} of {len(parts)} debts have a valid EMI, so the true total is higher)"
+                  if emi_unknown else "") + "."]
+        if bad_balance:
+            res.append(f"{bad_balance} debt(s) have an INVALID stored balance and are left out of these totals.")
+        inc = state["income"]
+        if inc is None:
+            res.append("EMI-to-income ratio: UNAVAILABLE (income could not be loaded).")
+        elif inc == "missing" or inc <= 0:
+            res.append("EMI-to-income ratio: CANNOT BE CALCULATED (no income recorded this month).")
+        else:
+            res.append(f"EMI burden: {'at least ' if emi_unknown else ''}{_inr(emi)} is "
+                       f"{'at least ' if emi_unknown else ''}{_pct(emi, inc)} of this month's recorded income.")
+        return res
+
+    async def recurring():
+        rows = await db.recurring.find({"user_id": uid, "active": True},
+                                       {"_id": 0, "name": 1, "amount": 1, "frequency": 1}).to_list(100)
+        if not rows:
+            return ["Recurring commitments: none set up."]
+        per_month = {"monthly": 1, "weekly": 4.33, "daily": 30}
+        total, parts, problems = 0.0, [], []
+        for r in rows:
+            name = _label(r.get("name"))
+            raw = r.get("amount")
+            a = _fin(raw)
+            mult = per_month.get(r.get("frequency"))
+            if a is None:
+                problems.append(f"{name} (amount {'not recorded' if raw is None else 'INVALID in stored data'})")
+                continue
+            if mult is None:
+                problems.append(f"{name} (frequency not recognised)")
+                continue
+            total += a * mult
+            parts.append(f"{name} {_inr(a)}/{r['frequency']}")
+        res = []
+        if parts:
+            res.append(f"Recurring commitments: {len(parts)} active, about {_inr(total)}/month ({'; '.join(parts[:6])})"
+                       + (", excluding those listed below" if problems else "") + ".")
+        if problems:
+            res.append("Recurring commitments left out of the monthly total: " + "; ".join(problems[:6]) + ".")
+        return res
+
+    async def goals():
+        rows = await db.goals.find({"user_id": uid},
+                                   {"_id": 0, "title": 1, "target_amount": 1, "saved_amount": 1, "target_date": 1}).to_list(50)
+        if not rows:
+            return ["Savings goals: none set."]
+        parts, problems, saved_total = [], [], 0.0
+        for g in rows:
+            title = _label(g.get("title"))
+            raw_tgt, raw_saved = g.get("target_amount"), g.get("saved_amount")
+            tgt, saved = _fin(raw_tgt), _fin(raw_saved)
+            if tgt is None or tgt <= 0:
+                problems.append(f"{title} (target {'not recorded' if raw_tgt is None else 'INVALID in stored data'})")
+                continue
+            if saved is None:
+                problems.append(f"{title} (saved amount {'not recorded' if raw_saved is None else 'INVALID in stored data'})")
+                continue
+            saved_total += saved
+            due = str(g.get("target_date") or "")[:10]
+            parts.append(f"{title} {_inr(saved)} of {_inr(tgt)} ({_pct(saved, tgt)})"
+                         + (f", target {due}" if due else ""))
+        res = []
+        if parts:
+            res.append(f"Savings goals: {'; '.join(parts[:6])}. Total held in savings goals {_inr(saved_total)} "
+                       "(money set aside, not a savings rate)"
+                       + (", excluding the goals listed below" if problems else "") + ".")
+        if problems:
+            res.append("Savings goals with unusable stored amounts (progress CANNOT BE CALCULATED): "
+                       + "; ".join(problems[:6]) + ".")
+        return res
+
+    async def emergency():
+        ef = await _emergency_stats(user)
+        _require_finite(ef)
+        if not ef["recommended"]:
+            return ["Emergency fund: CANNOT BE ASSESSED (no essential spending recorded to size it)."]
+        cur = f"{_inr(ef['current'])} saved" if ef["goal_id"] else "no emergency-fund goal set (₹0 tracked)"
+        return [f"Emergency fund: {cur} of a recommended {_inr(ef['recommended'])} "
+                f"({ef['months']} months of essentials at {_inr(ef['monthly_essentials'])}/month), {ef['coverage_pct']:g}% covered."]
+
+    async def investments():
+        inv = await invest_summary(user=user)
+        if not inv["holdings_count"] and not inv["sips_count"]:
+            return ["Investments: none recorded."]
+        alloc = ", ".join(f"{a['kind']} {a['pct']:g}%" for a in inv["allocation"])
+        return [f"Investments: {inv['holdings_count']} holdings, invested {_inr(inv['invested'])}, current value "
+                f"{_inr(inv['current_value'])} (gain {_inr(inv['gain'])}, {inv['gain_pct']:g}%)"
+                + (f", allocation {alloc}" if alloc else "")
+                + f"; {inv['sips_count']} active SIPs totalling {_inr(inv['monthly_sip'])}/month."]
+
+    async def net_worth():
+        nw = await networth(user=user)
+        return [f"Net worth (app-calculated): {_inr(nw['net_worth'])} = assets {_inr(nw['assets']['total'])} "
+                f"- liabilities {_inr(nw['liabilities']['total'])}."]
+
+    async def health():
+        # health_breakdown also records today's score in health_snapshots, as the Coach always did.
+        hb = await health_breakdown(user=user)
+        comps = ", ".join(
+            f"{'Savings (goal-savings score, not the cash-flow savings rate)' if c['key'] == 'savings' else c['label']} "
+            f"{c['points']}/{c['max']}" for c in hb["components"])
+        return [f"Nugvio Health Score (calculated by the app; quote it, never recompute it): {hb['overall']}/100. Components: {comps}."]
+
+    async def issues():
+        ac = await action_center(user=user)
+        tops = [i for i in ac["insights"] if i["severity"] in ("high", "medium")][:4]
+        wins = [i for i in ac["insights"] if i["severity"] == "win"][:2]
+        res = []
+        if tops:
+            res.append("Top issues flagged by the app: " + " | ".join(f"[{i['severity']}] {i['title']} — {i['message']}" for i in tops))
+        if wins:
+            res.append("Recent wins: " + " | ".join(i["title"] for i in wins))
+        return res
+
+    for name, build in (("Cash flow", cashflow), ("Budgets", budgets), ("Debts/EMIs", debts),
+                        ("Recurring commitments", recurring), ("Savings goals", goals),
+                        ("Emergency fund", emergency), ("Investments", investments),
+                        ("Net worth", net_worth), ("Nugvio Health Score", health), ("App insights", issues)):
+        await section(name, build)
+    if state["skipped"]:
+        lines.append(f"Note: {state['skipped']} stored entries had invalid amounts and were left out of these figures.")
     return "\n".join(lines)
+
+
+# ---------- Gemini ----------
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+COACH_MAX_OUTPUT_TOKENS = 2048   # thinking tokens count toward this, so 1000 could leave no room for the reply
+COACH_REQUEST_TIMEOUT = 105.0    # seconds for the whole /coach/chat request (frontend gives up at 120 s)
+COACH_SAVE_RESERVE = 5.0         # seconds kept back after Gemini to save the reply
+COACH_RESERVE_TIMEOUT = 10.0     # seconds for the daily-allowance check (part of the request deadline)
+COACH_ATTEMPT_TIMEOUT = 45.0     # seconds for one Gemini request, enforced with asyncio.wait_for
+COACH_MIN_ATTEMPT = 10.0         # a retry is only worth starting with at least this long left
+COACH_MAX_ATTEMPTS = 3
+COACH_BACKOFF = (1.0, 2.0)       # seconds before the 2nd and 3rd attempts
+COACH_TRANSIENT = {"rate_limited", "unavailable", "timeout", "network"}
+_coach_sleep = asyncio.sleep     # replaced in tests
+
+COACH_FALLBACK = "I'm here — ask me anything about money."
+COACH_OFFLINE = "My brain is offline for a moment. Please try again in a bit."
+_COACH_SETUP_ERROR = ("AI Coach isn't available right now because of a setup problem on our side — "
+                      "nothing you did. Your financial data is safe. Please try again later.")
+COACH_ERROR_REPLIES = {
+    "config": _COACH_SETUP_ERROR,
+    "auth": _COACH_SETUP_ERROR,
+    "bad_request": "I couldn't process that request. Please try again, or rephrase your question.",
+    "rate_limited": "I'm getting too many questions right now. Please wait a minute and try again.",
+    "quota_exhausted": ("AI Coach has reached its usage limit with our AI provider for now. "
+                        "Please try again later — your financial data is safe."),
+    "unavailable": COACH_OFFLINE,
+    "network": COACH_OFFLINE,
+    "timeout": "That answer took too long to put together. Please try again in a moment.",
+    "blocked": "I can't answer that one. Try asking about your money in a different way.",
+    "truncated": "My answer got cut off before I could finish. Please try again, or ask a narrower question.",
+    "truncated_partial": "(My answer got cut off before I could finish — tap Try again for the full answer.)",
+    "empty": "I couldn't put an answer together that time. Please try asking again.",
+}
+# Failure replies stored before failures were tagged with "error": never fed back into the prompt.
+_COACH_LEGACY_ERROR_TEXTS = {COACH_OFFLINE, COACH_FALLBACK}
+_GEMINI_BLOCK_FINISH = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"}
+
+
+class CoachAIError(Exception):
+    """A classified AI-provider failure. Carries only codes, never prompt, reply or key."""
+
+    def __init__(self, kind: str, status: Optional[int] = None, reason: Optional[str] = None,
+                 partial: Optional[str] = None):
+        super().__init__(kind)
+        self.kind, self.status, self.reason = kind, status, reason
+        self.partial = partial   # text Gemini produced before it was cut off (never logged)
+
+
+def _retry_after_seconds(value) -> Optional[float]:
+    """A Retry-After header as seconds to wait: delta-seconds ("30") or an HTTP-date
+    ("Wed, 30 Dec 2026 10:00:00 GMT", 0 if already past). Anything else counts as absent."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    try:
+        f = float(text)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - now_utc()).total_seconds())
+    return f if math.isfinite(f) and f >= 0 else None
+
+
+def _gemini_error_info(resp) -> dict:
+    """What a Gemini error body says, reduced to safe facts. Only `status` (Google's enum,
+    e.g. RESOURCE_EXHAUSTED) is ever logged; the message text is only searched, never logged.
+      per_day:        a 429 from a per-day quota (QuotaFailure quotaId containing "PerDay"):
+                      retrying today cannot succeed.
+      retry_delay:    RetryInfo.retryDelay in seconds ("33s"), if given.
+      about_thinking: the error message names the thinking setting (e.g. thinkingLevel
+                      not supported by this model)."""
+    info = {"status": None, "per_day": False, "retry_delay": None, "about_thinking": False}
+    try:
+        err = resp.json().get("error")
+    except Exception:
+        return info
+    if not isinstance(err, dict):
+        return info
+    st = err.get("status")
+    if isinstance(st, str) and re.fullmatch(r"[A-Z_]{1,40}", st):
+        info["status"] = st
+    msg = err.get("message")
+    if isinstance(msg, str) and re.search(r"thinking", msg, re.I):
+        info["about_thinking"] = True
+    for d in err.get("details") or []:
+        if not isinstance(d, dict):
+            continue
+        kind = str(d.get("@type", ""))
+        if kind.endswith("QuotaFailure"):
+            for v in d.get("violations") or []:
+                if isinstance(v, dict) and "perday" in str(v.get("quotaId", "")).lower():
+                    info["per_day"] = True
+        elif kind.endswith("RetryInfo"):
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)s", str(d.get("retryDelay", "")))
+            if m:
+                info["retry_delay"] = float(m.group(1))
+        elif kind.endswith("BadRequest"):
+            for v in d.get("fieldViolations") or []:
+                if isinstance(v, dict) and re.search(r"thinking", str(v.get("field", "")) + str(v.get("description", "")), re.I):
+                    info["about_thinking"] = True
+    return info
+
+
+def _gemini_reply_text(result) -> str:
+    """The reply text from a generateContent result, or CoachAIError(empty/blocked/truncated)."""
+    if not isinstance(result, dict):
+        raise CoachAIError("empty", status=200, reason="NOT_AN_OBJECT")
+    fb = result.get("promptFeedback")
+    block = fb.get("blockReason") if isinstance(fb, dict) else None
+    cands = result.get("candidates")
+    cand = cands[0] if isinstance(cands, list) and cands and isinstance(cands[0], dict) else None
+    if cand is None:
+        raise CoachAIError("blocked" if block else "empty", status=200, reason=block or "NO_CANDIDATES")
+    finish = cand.get("finishReason")
+    content = cand.get("content") if isinstance(cand.get("content"), dict) else {}
+    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    text = "".join(p["text"] for p in parts
+                   if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)).strip()
+    if not text:
+        kind = ("blocked" if finish in _GEMINI_BLOCK_FINISH else
+                "truncated" if finish == "MAX_TOKENS" else "empty")
+        raise CoachAIError(kind, status=200, reason=str(finish or "NO_TEXT")[:40])
+    if finish == "MAX_TOKENS":
+        # Cut off mid-answer: not a complete reply, so it is a (retryable, uncounted) failure.
+        raise CoachAIError("truncated", status=200, reason="MAX_TOKENS", partial=text)
+    return text
+
+
+_GEMINI_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+GEMINI_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
+_warned_env: set = set()
+
+
+def _warn_env_once(name: str, using: str) -> None:
+    # Names the variable only, never its value.
+    if name not in _warned_env:
+        _warned_env.add(name)
+        logging.warning("Config: %s is invalid; using %s", name, using)
+
+
+def _gemini_thinking_level() -> Optional[str]:
+    """GEMINI_THINKING_LEVEL: minimal|low|medium|high, or off/none/default/empty to send no
+    thinkingConfig. Unset means "low". An unknown value would make every request a 400, so it
+    falls back to "low" with a warning."""
+    v = os.environ.get("GEMINI_THINKING_LEVEL", "low").strip().lower()
+    if v in ("", "off", "none", "default"):
+        return None
+    if v not in GEMINI_THINKING_LEVELS:
+        _warn_env_once("GEMINI_THINKING_LEVEL", "low")
+        return "low"
+    return v
+
+
+async def _gemini_generate(prompt: str, deadline: float) -> str:
+    """One Coach reply from Gemini, finished by `deadline` (a time.monotonic() value).
+
+    Every attempt is capped with asyncio.wait_for (httpx timeouts are per stage only). Only
+    transient failures are retried (429 that is not a daily quota, 5xx, timeout, network), with
+    backoff or the server's Retry-After / RetryInfo delay, and only if another attempt can still
+    get COACH_MIN_ATTEMPT seconds before the deadline. A 400 is retried once without
+    thinkingConfig only when Gemini's error says the thinking setting is the problem.
+    Raises CoachAIError for every failure."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise CoachAIError("config", reason="GEMINI_API_KEY is not set")
+    model = os.environ.get("GEMINI_MODEL", "").strip() or GEMINI_DEFAULT_MODEL
+    if not _GEMINI_MODEL_RE.fullmatch(model):
+        # The model name goes into the request path: never let it add path segments or a query.
+        raise CoachAIError("config", reason="GEMINI_MODEL is invalid")
+    thinking = _gemini_thinking_level()
+    url = GEMINI_URL.format(model=model)
+    attempt = 0
+    while True:
+        attempt += 1
+        remaining = deadline - time.monotonic()
+        if remaining < 1.0:
+            raise CoachAIError("timeout", reason="DEADLINE")
+        gen = {"temperature": 0.7, "maxOutputTokens": COACH_MAX_OUTPUT_TOKENS}
+        if thinking:
+            # Low thinking keeps answers fast: long thinking on finance questions was running
+            # past the request timeout and using up the output-token budget.
+            gen["thinkingConfig"] = {"thinkingLevel": thinking}
+        payload = {
+            "system_instruction": {"parts": [{"text": COACH_SYSTEM}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen,
+        }
+        attempt_timeout = min(COACH_ATTEMPT_TIMEOUT, remaining)
+        wait = None   # server-requested retry delay, seconds
+        try:
+            async with httpx.AsyncClient(timeout=attempt_timeout) as client:
+                resp = await asyncio.wait_for(
+                    client.post(url, headers={"x-goog-api-key": key, "Content-Type": "application/json"}, json=payload),
+                    timeout=attempt_timeout)
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            err = CoachAIError("timeout")
+        except httpx.HTTPError as e:
+            err = CoachAIError("network", reason=type(e).__name__)
+        else:
+            status = resp.status_code
+            if status == 200:
+                try:
+                    result = resp.json()
+                except ValueError:
+                    raise CoachAIError("empty", status=200, reason="INVALID_JSON")
+                return _gemini_reply_text(result)
+            info = _gemini_error_info(resp)
+            if status == 400 and thinking and info["about_thinking"]:
+                if deadline - time.monotonic() < COACH_MIN_ATTEMPT:
+                    raise CoachAIError("bad_request", status=400, reason=info["status"])
+                logging.warning("Coach: Gemini does not accept thinkingConfig for this model (%s); retrying without it",
+                                info["status"])
+                thinking = None
+                continue
+            if status == 429:
+                kind = "quota_exhausted" if info["per_day"] else "rate_limited"
+                wait = _retry_after_seconds(resp.headers.get("retry-after"))
+                if wait is None:
+                    wait = info["retry_delay"]
+            elif status == 408:
+                kind = "timeout"          # Google's request timeout: transient, retried like a timeout
+            elif status in (401, 403):
+                kind = "auth"
+            elif status == 404:
+                kind = "config"
+            elif status >= 500:
+                kind = "unavailable"
+            else:
+                kind = "bad_request"
+            err = CoachAIError(kind, status=status, reason=info["status"])
+        if err.kind not in COACH_TRANSIENT or attempt >= COACH_MAX_ATTEMPTS:
+            raise err
+        delay = COACH_BACKOFF[min(attempt - 1, len(COACH_BACKOFF) - 1)]
+        if wait is not None:
+            delay = max(delay, wait)
+        if time.monotonic() + delay + COACH_MIN_ATTEMPT > deadline:   # another attempt could not finish
+            raise err
+        logging.warning("Coach: Gemini attempt %d failed (kind=%s, status=%s, reason=%s); retrying in %.0fs",
+                        attempt, err.kind, err.status, err.reason, delay)
+        await _coach_sleep(delay)
+
+
+# ---------- daily allowance (ported from security/phase1-hardening) ----------
+# AI Coach daily allowance (protects the Gemini quota; matches the free plan).
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    """An integer setting; a non-integer or too-small value falls back to the default with a
+    warning (instead of crashing the server at import)."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        v = int(raw.strip())
+    except ValueError:
+        v = None
+    if v is None or v < minimum:
+        _warn_env_once(name, str(default))
+        return default
+    return v
+
+COACH_DAILY_LIMIT = _env_int("COACH_DAILY_LIMIT", 5)
+COACH_DEMO_DAILY_LIMIT = _env_int("COACH_DEMO_DAILY_LIMIT", 50)
+IST = timezone(timedelta(hours=5, minutes=30))
+
+def ist_day_start_iso() -> str:
+    start = now_utc().astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.astimezone(timezone.utc).isoformat()
+
+# Concurrency-safe allowance. Counting saved replies alone lets simultaneous requests
+# from one user all pass the check before any reply is saved. So each request first
+# reserves a slot: under a per-user lock it counts today's successful replies plus
+# requests still in flight, and only then takes a slot. The slot is always released
+# when the request ends (success, Gemini failure, timeout or error). A successful reply is
+# saved before release, so the database count takes over from the reservation.
+# Held in memory: correct for the single Render process.
+#
+# Only successful replies count. Every failure reply is saved with an "error" field;
+# failure replies saved before that field existed are recognised by their exact text.
+#
+# Stale counts: a count query can be evaluated before another request's reply is saved
+# and return after that request has released its slot, so neither the count nor the
+# in-flight total includes it. Every release therefore bumps a per-user completion
+# counter (after the reply is saved). If it changed while we were counting, count again.
+# The loop ends: completions only come from in-flight requests, and no new ones can
+# start while we hold this user's lock.
+# Per-user locks and completion counters are never deleted while the process runs: a
+# deleted counter could restart at a value a counting request already saw and hide a
+# completion. They are tiny (one lock + one int per Coach user) and reset on restart.
+_coach_inflight: dict = {}     # (user_id, IST day) -> requests in progress
+_coach_locks: dict = {}        # user_id -> asyncio.Lock (one per user, always the same)
+_coach_completions: dict = {}  # user_id -> requests finished so far (only ever increases)
+
+def coach_limit_for(user: dict) -> int:
+    demo_email = os.environ.get("ADMIN_EMAIL", "demo@nugvio.in").lower()
+    return COACH_DEMO_DAILY_LIMIT if (user.get("email") or "").lower() == demo_email else COACH_DAILY_LIMIT
+
+def _coach_counted_query(uid: str, day: str) -> dict:
+    return {"user_id": uid, "role": "coach", "at": {"$gte": day},
+            "error": {"$exists": False}, "text": {"$nin": sorted(_COACH_LEGACY_ERROR_TEXTS)}}
+
+async def coach_reserve(user: dict) -> tuple:
+    uid = user["id"]
+    limit = coach_limit_for(user)
+    day = ist_day_start_iso()
+    key = (uid, day)
+    lock = _coach_locks.setdefault(uid, asyncio.Lock())
+    async with lock:
+        while True:
+            seen = _coach_completions.get(uid, 0)
+            used = await db.coach_messages.count_documents(_coach_counted_query(uid, day))
+            if _coach_completions.get(uid, 0) == seen:
+                break  # nothing finished during the count, so it is current
+        if used >= limit:
+            raise HTTPException(429, f"You've used today's {limit} AI Coach messages. They reset at midnight (IST).")
+        if used + _coach_inflight.get(key, 0) >= limit:
+            raise HTTPException(429, "Your last AI Coach message is still being answered. Please wait for it to finish.")
+        _coach_inflight[key] = _coach_inflight.get(key, 0) + 1
+    return key
+
+def coach_release(key: tuple) -> None:
+    # Synchronous on purpose: it can't be interrupted, so it always runs in `finally`.
+    uid = key[0]
+    _coach_completions[uid] = _coach_completions.get(uid, 0) + 1
+    n = _coach_inflight.get(key, 0) - 1
+    if n > 0:
+        _coach_inflight[key] = n
+    else:
+        _coach_inflight.pop(key, None)
+
+
+# ---------- chat ----------
+COACH_DUPLICATE_DETAIL = "This question is still being answered. Please wait a moment, then tap Try again."
+_coach_active: set = set()     # (user_id, request_id) being answered in this process
+
+
+async def _coach_save_reply(body: CoachMsgIn, user: dict, rid: str, reply: str, actions: list,
+                            error: Optional[str]) -> dict:
+    """Store THE reply for request `rid`: one coach record per question (unique index on
+    user_id + request_id + role), updated in place, so a retry replaces an earlier failure.
+
+    Writes are order-independent, because a cancelled Motor call can still land later (Motor runs
+    it on a thread): a success always replaces the record; a failure only creates the record or
+    replaces an earlier failure, and never overwrites a success. So one question can never end up
+    with both a success and a failure record, whatever order the writes complete in."""
+    fields = {"session_id": body.session_id, "text": reply, "actions": actions, "at": now_iso()}
+    key = {"user_id": user["id"], "request_id": rid, "role": "coach"}
+    if error:
+        flt = {**key, "error": {"$exists": True}}     # never matches a success...
+        update = {"$set": {**fields, "error": error}, "$setOnInsert": {"id": new_id()}}
+    else:
+        flt = key
+        update = {"$set": fields, "$unset": {"error": ""}, "$setOnInsert": {"id": new_id()}}
+    out = {"reply": reply, "actions": actions}
+    if error:
+        out["error"] = error
+    if error and await db.coach_messages.find_one({**key, "error": {"$exists": False}}, {"_id": 1}):
+        return out   # already answered: a failure never replaces it (the unique index also enforces this)
+    for attempt in (1, 2):
+        try:
+            await db.coach_messages.update_one(flt, update, upsert=True)
+            return out
+        except DuplicateKeyError:
+            if error:
+                # ...so the upsert tried to insert next to an existing success: the success stands.
+                return out
+            if attempt == 2:
+                raise
+            # Two upserts raced to create the record; the second now updates it.
+    return out
+
 
 @api.post("/coach/chat")
 async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
-    sid = f"{user['id']}::{body.session_id}"
+    # One deadline for the whole request (allowance check, saving the question, history,
+    # financial snapshot, Gemini with retries, saving the reply), enforced by asyncio.wait_for
+    # and kept under the frontend's 120 s Coach timeout. Worst case: COACH_REQUEST_TIMEOUT plus
+    # COACH_SAVE_RESERVE to record the timeout reply.
+    deadline = time.monotonic() + COACH_REQUEST_TIMEOUT
+    rid = body.request_id or new_id()   # no client id: a fresh one, so nothing is de-duplicated
+    active = (user["id"], rid)
+    # Check-and-add with no await in between: atomic on the event loop.
+    if active in _coach_active:
+        raise HTTPException(409, COACH_DUPLICATE_DETAIL)
+    _coach_active.add(active)
+    run: dict = {}          # filled by _coach_reply: {"save": the final-save task}
+    deferred = False        # True when a pending save will do the cleanup when it finishes
+    key = None
+    try:
+        if body.request_id:
+            # Already answered (e.g. the browser gave up before the reply arrived): return the
+            # stored answer. No Gemini call, and it was counted once when it was saved.
+            try:
+                done = await asyncio.wait_for(db.coach_messages.find_one(
+                    {"user_id": user["id"], "request_id": rid, "role": "coach", "error": {"$exists": False}},
+                    {"_id": 0, "text": 1, "actions": 1}), timeout=COACH_RESERVE_TIMEOUT)
+            except asyncio.TimeoutError:
+                logging.error("Coach: replay lookup exceeded %.0fs", COACH_RESERVE_TIMEOUT)
+                raise HTTPException(503, "AI Coach is busy right now. Please try again in a moment.")
+            if done:
+                return {"reply": done["text"], "actions": done.get("actions") or [], "replayed": True}
+        try:
+            key = await asyncio.wait_for(coach_reserve(user), timeout=COACH_RESERVE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logging.error("Coach: allowance check exceeded %.0fs", COACH_RESERVE_TIMEOUT)
+            raise HTTPException(503, "AI Coach is busy right now. Please try again in a moment.")
+        try:
+            return await asyncio.wait_for(_coach_reply(body, user, rid, deadline, run),
+                                          timeout=max(1.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            logging.error("Coach: request exceeded the %.0fs limit", COACH_REQUEST_TIMEOUT)
+            timeout_out = {"reply": COACH_ERROR_REPLIES["timeout"], "actions": [], "error": "timeout"}
+            save = run.get("save")
+            if save is not None:
+                # The answer exists and is being saved: give the save a moment and return it.
+                try:
+                    return await asyncio.wait_for(asyncio.shield(save), timeout=COACH_SAVE_RESERVE)
+                except asyncio.TimeoutError:
+                    # Still saving. Don't write a timeout record next to it; keep this question
+                    # "in progress" (a resend gets 409, then the saved answer) and keep the
+                    # allowance slot until the save finishes.
+                    logging.error("Coach: reply save still pending after the deadline")
+                    deferred = True
+                    reserved = key
 
-    # Save user message
-    await db.coach_messages.insert_one({
-        "id": new_id(),
-        "user_id": user["id"],
-        "session_id": body.session_id,
-        "role": "user",
-        "text": body.text,
-        "at": now_iso()
-    })
+                    def _finish(_task):
+                        coach_release(reserved)
+                        _coach_active.discard(active)
+                        if not _task.cancelled() and _task.exception() is not None:
+                            logging.error("Coach: late reply save failed (%s)", type(_task.exception()).__name__)
+
+                    save.add_done_callback(_finish)
+                    return timeout_out
+                except Exception as e:
+                    logging.warning("Coach: reply save failed (%s)", type(e).__name__)
+                    return timeout_out
+            # Timed out before an answer existed: record the timeout (it can never replace a success).
+            try:
+                return await asyncio.wait_for(_coach_save_reply(body, user, rid, timeout_out["reply"], [], "timeout"),
+                                              timeout=COACH_SAVE_RESERVE)
+            except Exception as e:
+                logging.warning("Coach: could not save the timeout reply (%s)", type(e).__name__)
+                return timeout_out
+    finally:
+        if not deferred:
+            if key is not None:
+                coach_release(key)
+            _coach_active.discard(active)
+
+
+async def _coach_reply(body: CoachMsgIn, user: dict, rid: str, deadline: float, run: dict) -> dict:
+    # Save the user's question once per request id: a retry of the same question doesn't repeat it.
+    try:
+        await db.coach_messages.update_one(
+            {"user_id": user["id"], "request_id": rid, "role": "user"},
+            {"$setOnInsert": {"id": new_id(), "session_id": body.session_id, "text": body.text, "at": now_iso()}},
+            upsert=True)
+    except DuplicateKeyError:
+        pass   # a concurrent upsert (another process) created it first: the question is saved once
 
     # Load the newest messages (including the one just saved), then put them back in
     # chronological order. Sorting oldest-first with a cap returned the OLDEST messages,
     # so once a session passed the cap the latest question was missing from the prompt.
+    # Failure replies are not conversation: they are left out of the prompt.
     hist = await db.coach_messages.find(
-        {"user_id": user["id"], "session_id": body.session_id},
+        {"user_id": user["id"], "session_id": body.session_id, "error": {"$exists": False}},
         {"_id": 0}
     ).sort("at", -1).to_list(COACH_PROMPT_HISTORY)
     hist.reverse()
+    hist = [m for m in hist if not (m.get("role") == "coach" and m.get("text") in _COACH_LEGACY_ERROR_TEXTS)]
 
     convo = "\n".join(
         f"{m['role'].upper()}: {m['text']}"
@@ -1396,102 +2128,50 @@ async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
     # Build user's live financial context
     ctx = ""
     try:
-        ctx = await _coach_context(user)
+        ctx = await _coach_snapshot(user)
     except Exception as e:
-        logging.warning(f"Coach context failed: {e}")
+        logging.warning("Coach snapshot failed (%s)", type(e).__name__)
 
     prompt = (
-        (
-            f"LIVE FINANCIAL SNAPSHOT OF THIS USER:\n{ctx}\n\n"
-            if ctx else ""
-        )
-        + f"CONVERSATION:\n{convo}\n\n"
-        + "Respond to the latest USER message as Nugvio Coach."
-    )
+        f"LIVE FINANCIAL SNAPSHOT OF THIS USER:\n{ctx}\n\n"
+        if ctx else
+        "LIVE FINANCIAL SNAPSHOT OF THIS USER: UNAVAILABLE right now. Do not guess their numbers; "
+        "if they ask about them, say the data couldn't be loaded and to try again shortly.\n\n"
+    ) + f"CONVERSATION:\n{convo}\n\n" + "Respond to the latest USER message as Nugvio Coach."
 
-    fallback = "I'm here — ask me anything about money."
-    reply = fallback
-    actions = []
+    actions, error = [], None
+    try:
+        # Gemini must finish early enough to leave time for saving the reply.
+        reply, actions = _parse_coach_actions(await _gemini_generate(prompt, deadline - COACH_SAVE_RESERVE))
+        if not reply:
+            # Only an ACTIONS block came back: nothing to show.
+            raise CoachAIError("empty", status=200, reason="ACTIONS_ONLY")
+    except CoachAIError as e:
+        # Log only codes: never the prompt, reply, financial data or key.
+        if e.reason == "GEMINI_API_KEY is not set":
+            logging.warning("Coach: GEMINI_API_KEY is not set; sending the setup-problem reply")
+        elif e.kind in ("empty", "blocked", "truncated"):
+            logging.warning("Coach: Gemini returned no text (kind=%s, reason=%s)", e.kind, e.reason)
+        else:
+            logging.error("Coach Gemini failed: kind=%s status=%s reason=%s", e.kind, e.status, e.reason)
+        error, actions = e.kind, []
+        reply = COACH_ERROR_REPLIES.get(e.kind, COACH_OFFLINE)
+        if e.kind == "truncated" and e.partial:
+            # Show what arrived, clearly marked as incomplete; no action buttons from a cut-off reply.
+            partial, _ = _parse_coach_actions(e.partial)
+            if partial:
+                reply = f"{partial}\n\n{COACH_ERROR_REPLIES['truncated_partial']}"
+    except Exception as e:
+        logging.error("Coach Gemini failed: unexpected %s", type(e).__name__)
+        error, actions, reply = "unavailable", [], COACH_OFFLINE
 
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    # The final save runs as its own task, shielded from the request deadline: if the deadline
+    # hits mid-save, coach_chat can still wait for it (and return the real answer) or hand the
+    # cleanup to it, instead of abandoning a write that may complete anyway.
+    run["save"] = asyncio.ensure_future(_coach_save_reply(body, user, rid, reply, actions, error))
+    return await asyncio.shield(run["save"])
 
-    if not gemini_key:
-        logging.warning("Coach: GEMINI_API_KEY is not set; sending the fallback reply")
-    else:
-        try:
-            payload = {
-                "system_instruction": {
-                    "parts": [{"text": COACH_SYSTEM}]
-                },
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [{"text": prompt}]
-                    }
-                ],
-                "generationConfig": {
-                    "temperature": 0.7,
-                    "maxOutputTokens": 1000
-                }
-            }
 
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/"
-                "models/gemini-3.8-flash:generateContent"
-            )
-
-            # Gemini replies can take ~30s; 30s was cutting them off (httpx.ReadTimeout).
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                response = await client.post(
-                    url,
-                    headers={
-                        "x-goog-api-key": gemini_key,
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-
-            response.raise_for_status()
-            result = response.json()
-
-            text = (
-                result.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
-            )
-            if not text:
-                # Log only Gemini's reason codes: never the prompt, reply or user data.
-                cand = (result.get("candidates") or [{}])[0]
-                logging.warning(
-                    "Coach: Gemini returned no text (finishReason=%s, blockReason=%s)",
-                    cand.get("finishReason"), (result.get("promptFeedback") or {}).get("blockReason"))
-            reply = text or reply
-
-            reply, actions = _parse_coach_actions(reply)
-            if not reply:
-                # Only an ACTIONS block came back: nothing to show, so use the fallback.
-                logging.warning("Coach: Gemini reply had no text before the ACTIONS line")
-                reply, actions = fallback, []
-
-        except Exception as e:
-            logging.exception(f"Coach Gemini failed: {e}")
-            reply = (
-                "My brain is offline for a moment. Please try again in a bit."
-            )
-
-    await db.coach_messages.insert_one({
-        "id": new_id(),
-        "user_id": user["id"],
-        "session_id": body.session_id,
-        "role": "coach",
-        "text": reply,
-        "actions": actions,
-        "at": now_iso()
-    })
-
-    return {"reply": reply, "actions": actions}
 @api.get("/coach/history")
 async def coach_history(session_id: str, user: dict = Depends(get_current_user)):
     # Newest messages first (so the cap keeps the latest), returned oldest-first as before.
@@ -2120,6 +2800,14 @@ async def seed_wealth_demo():
             "user_id": u["id"], "date": (now_utc() - timedelta(days=8)).date().isoformat(), "score": 68
         })
 
+async def ensure_coach_indexes():
+    await db.coach_messages.create_index([("user_id", 1), ("session_id", 1)])
+    # One question/reply record per Coach request (see _coach_save_reply). Partial: older records
+    # have no request_id and are not affected.
+    await db.coach_messages.create_index(
+        [("user_id", 1), ("request_id", 1), ("role", 1)], unique=True,
+        partialFilterExpression={"request_id": {"$exists": True}}, name="coach_request_once")
+
 @app.on_event("startup")
 async def startup():
     await db.users.create_index("email", unique=True)
@@ -2127,7 +2815,7 @@ async def startup():
     await db.goals.create_index("user_id")
     await db.debts.create_index("user_id")
     await db.budgets.create_index([("user_id", 1), ("category", 1)], unique=True)
-    await db.coach_messages.create_index([("user_id", 1), ("session_id", 1)])
+    await ensure_coach_indexes()
     await db.recurring.create_index("user_id")
     await seed_demo()
     await seed_recurring_demo()
