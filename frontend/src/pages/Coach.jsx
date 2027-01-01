@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api } from "@/lib/api";
+import { api, apiErrorMessage } from "@/lib/api";
 import { Send, Bot, User, Sparkles } from "lucide-react";
 
 const SESSION_KEY = "nugvio_coach_session";
@@ -11,6 +11,8 @@ const STATIC_SUGGESTIONS = [
   "What should I do first this month?",
 ];
 
+// Same limit as COACH_MAX_CHARS in backend/server.py.
+export const COACH_MAX_CHARS = 1000;
 export const COACH_TIMEOUT_MS = 120000;
 export const COACH_ERROR_TEXT =
   "I'm having trouble connecting to your AI Coach right now. Your financial data is safe. Please try again in a moment.";
@@ -35,7 +37,8 @@ export default function Coach() {
   const [busy, setBusy] = useState(false);
   const [sid] = useState(() => {
     let s = localStorage.getItem(SESSION_KEY);
-    if (!s) { s = "s-" + Math.random().toString(36).slice(2, 10); localStorage.setItem(SESSION_KEY, s); }
+    // The backend only accepts 1-100 of these characters; replace anything else with a fresh id.
+    if (!s || !/^[A-Za-z0-9_-]{1,100}$/.test(s)) { s = "s-" + Math.random().toString(36).slice(2, 10); localStorage.setItem(SESSION_KEY, s); }
     return s;
   });
   const scrollRef = useRef(null);
@@ -103,6 +106,12 @@ export default function Coach() {
         setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach',
                               error: status === 429 ? "limit" : status === 409 ? "in_progress" : "busy",
                               text: detail, retry: status === 429 ? undefined : retry }]);
+      } else if (status === 422) {
+        // The message itself was refused, so sending it again can't help: say why instead.
+        setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', error: "invalid",
+                              text: text.length > COACH_MAX_CHARS
+                                ? `Please keep messages under ${COACH_MAX_CHARS.toLocaleString("en-IN")} characters.`
+                                : apiErrorMessage(err, "I couldn't read that message. Please rephrase it.") }]);
       } else {
         setMsgs(m => [...m, { id: 'e'+Date.now(), role: 'coach', error: timedOut ? "timeout" : "request",
                               text: timedOut ? COACH_TIMEOUT_TEXT : COACH_ERROR_TEXT, retry }]);
@@ -116,6 +125,9 @@ export default function Coach() {
         <div>
           <h1 className="text-4xl font-bold">AI Coach</h1>
           <p className="text-[var(--ink-soft)] mt-1">A smart friend, on tap. No jargon. No hype.</p>
+          <p className="text-xs text-[var(--ink-soft)] mt-1" data-testid="coach-privacy-note">
+            To answer, your question, recent chat and a summary of your finances are sent to Google Gemini (never your email or password). Please don't type card numbers, PINs or OTPs.
+          </p>
         </div>
         <div className="chip" data-testid="coach-context-chip" style={{ background: "#EFF6FF", borderColor: "#BFDBFE" }}>
           <Sparkles size={13} color="#2563EB" /> <span className="font-semibold text-[var(--blue)]">Sees your live numbers</span>
@@ -164,7 +176,7 @@ export default function Coach() {
       </div>
 
       <form onSubmit={(e)=>{e.preventDefault(); send();}} className="card p-3 flex gap-2 shrink-0" data-testid="coach-form">
-        <input data-testid="coach-input" className="input flex-1" placeholder="Ask about money…" value={input} onChange={e=>setInput(e.target.value)} />
+        <input data-testid="coach-input" aria-label="Your message to the AI Coach" maxLength={COACH_MAX_CHARS} className="input flex-1" placeholder="Ask about money…" value={input} onChange={e=>setInput(e.target.value)} />
         <button data-testid="coach-send" disabled={busy} className="pill-btn btn-primary flex items-center gap-2"><Send size={16}/> Send</button>
       </form>
     </div>

@@ -28,8 +28,8 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel, Field, EmailStr, ConfigDict, field_validator
 
-# LLM
-
+from security import (LOGIN_PASSWORD_MAX, PASSWORD_MIN, LoginLimiter, SecurityHeadersMiddleware,
+                      check_new_password, client_ip, password_bytes)
 
 # ------------------ CONFIG ------------------
 JWT_SECRET = os.environ["JWT_SECRET"]
@@ -121,11 +121,14 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 def hash_pw(p: str) -> str:
-    return bcrypt.hashpw(p.encode(), bcrypt.gensalt()).decode()
+    return bcrypt.hashpw(password_bytes(p), bcrypt.gensalt()).decode()
 
-def verify_pw(p: str, h: str) -> bool:
+def verify_pw(p: str, h: Optional[str]) -> bool:
+    """False for a wrong password, and for accounts with no password (Google sign-in only)."""
+    if not h:
+        return False
     try:
-        return bcrypt.checkpw(p.encode(), h.encode())
+        return bcrypt.checkpw(password_bytes(p), h.encode())
     except Exception:
         return False
 
@@ -199,12 +202,24 @@ class FiniteModel(BaseModel):
 
 class RegisterIn(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=6)
+    password: str = Field(min_length=PASSWORD_MIN)
     name: str = Field(min_length=1, max_length=60)
+
+    @field_validator("password")
+    @classmethod
+    def _password_rules(cls, v):
+        return check_new_password(v)
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, v):
+        if not v.strip():
+            raise ValueError("Name can't be blank")
+        return v
 
 class LoginIn(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(max_length=LOGIN_PASSWORD_MAX)   # no minimum: older accounts keep working
 
 class ExpenseIn(FiniteModel):
     description: str
@@ -253,9 +268,20 @@ class DebtIn(FiniteModel):
     apr: float = Field(ge=0, le=MAX_APR_PCT)  # annual %
     min_payment: float = Field(gt=0, le=MAX_RUPEES)
 
+COACH_MAX_CHARS = 1000                          # keep in step with frontend/src/pages/Coach.jsx
+COACH_SESSION_PATTERN = r"^[A-Za-z0-9_-]{1,100}$"
+
 class CoachMsgIn(BaseModel):
-    session_id: str
-    text: str
+    session_id: str = Field(pattern=COACH_SESSION_PATTERN)
+    text: str = Field(max_length=COACH_MAX_CHARS)
+
+    @field_validator("text")
+    @classmethod
+    def _text_not_blank(cls, v):
+        if not v.strip():
+            raise ValueError("Message can't be blank")
+        return v
+
     # Client-made id for one question. A resend with the same id ("Try again") replays a stored
     # answer, or retries a failed one in place, instead of creating a duplicate. Optional: older
     # clients send none and every request is then a new question.
@@ -337,22 +363,45 @@ async def register(body: RegisterIn, response: Response):
         "id": uid,
         "email": email,
         "name": body.name.strip(),
-        "password_hash": hash_pw(body.password),
+        "password_hash": await asyncio.to_thread(hash_pw, body.password),
         "nug_points": 100,  # welcome bonus
         "streak_days": 1,
         "created_at": now_iso(),
     }
-    await db.users.insert_one(doc)
+    try:
+        await db.users.insert_one(doc)
+    except DuplicateKeyError:   # two sign-ups for one email at the same moment
+        raise HTTPException(400, "Email already registered")
     token = make_token(uid, email)
     response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=ACCESS_TTL_MIN * 60, path="/")
     return {"id": uid, "email": email, "name": doc["name"], "nug_points": 100, "token": token}
 
+login_limiter = LoginLimiter()
+
+def _too_many_logins(wait: int) -> HTTPException:
+    mins = max(1, (wait + 59) // 60)
+    return HTTPException(429, f"Too many failed login attempts. Please try again in {mins} minute{'s' if mins != 1 else ''}.",
+                         headers={"Retry-After": str(wait)})
+
 @api.post("/auth/login")
-async def login(body: LoginIn, response: Response):
+async def login(body: LoginIn, request: Request, response: Response):
     email = body.email.lower().strip()
-    u = await db.users.find_one({"email": email})
-    if not u or not verify_pw(body.password, u["password_hash"]):
+    ip = client_ip(request.headers.get("x-forwarded-for", ""), request.client.host if request.client else None)
+    wait = login_limiter.retry_after(email, ip)
+    if wait:
+        raise _too_many_logins(wait)
+    attempt = login_limiter.begin(email, ip)
+    try:
+        u = await db.users.find_one({"email": email})
+        # bcrypt is slow on purpose; a thread keeps other users' requests moving meanwhile.
+        ok = await asyncio.to_thread(verify_pw, body.password, (u or {}).get("password_hash"))
+    except BaseException:
+        login_limiter.cancel(email, ip, attempt)
+        raise
+    if not u or not ok:
+        # Same answer for unknown email, wrong password and Google-only accounts.
         raise HTTPException(401, "Invalid credentials")
+    login_limiter.succeed(email, ip, attempt)
     token = make_token(u["id"], email)
     response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=ACCESS_TTL_MIN * 60, path="/")
     return {"id": u["id"], "email": u["email"], "name": u["name"], "nug_points": u.get("nug_points", 0), "token": token}
@@ -367,19 +416,29 @@ async def logout(request: Request, response: Response):
     return {"ok": True}
 
 class GoogleSessionIn(BaseModel):
-    session_id: str
+    session_id: str = Field(min_length=1, max_length=2048)
 
 @api.post("/auth/google/session")
 async def google_session(body: GoogleSessionIn, response: Response):
     # Exchange session_id with Emergent Auth (must happen server-side)
-    async with httpx.AsyncClient() as client:
-        r = await client.get(
-            "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
-            headers={"X-Session-ID": body.session_id}, timeout=15.0)
+    try:
+        async with httpx.AsyncClient() as client:
+            r = await client.get(
+                "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
+                headers={"X-Session-ID": body.session_id}, timeout=15.0)
+    except (httpx.HTTPError, ValueError) as e:
+        logging.warning("Google sign-in: provider unreachable (%s)", type(e).__name__)
+        raise HTTPException(503, "Google sign-in isn't responding right now. Please try again in a moment.")
     if r.status_code != 200:
         raise HTTPException(401, "Invalid or expired session")
-    data = r.json()
-    email = data["email"].lower().strip()
+    try:
+        data = r.json()
+        email, session_token = data["email"].lower().strip(), data["session_token"]
+        if not email or not isinstance(session_token, str) or not session_token:
+            raise ValueError("empty field")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        logging.warning("Google sign-in: unexpected provider response")
+        raise HTTPException(503, "Google sign-in isn't responding right now. Please try again in a moment.")
     u = await db.users.find_one({"email": email}, {"_id": 0, "password_hash": 0})
     if not u:
         u = {
@@ -392,10 +451,12 @@ async def google_session(body: GoogleSessionIn, response: Response):
             "streak_days": 1,
             "created_at": now_iso(),
         }
-        await db.users.insert_one(dict(u))
+        try:
+            await db.users.insert_one(dict(u))
+        except DuplicateKeyError:   # the same person signed in twice at the same moment
+            u = await db.users.find_one({"email": email}, {"_id": 0, "password_hash": 0})
     elif data.get("picture") and not u.get("picture"):
         await db.users.update_one({"id": u["id"]}, {"$set": {"picture": data["picture"]}})
-    session_token = data["session_token"]
     await db.user_sessions.insert_one({
         "id": new_id(), "user_id": u["id"], "session_token": session_token,
         "expires_at": (now_utc() + timedelta(days=7)).isoformat(), "created_at": now_iso(),
@@ -2173,7 +2234,7 @@ async def _coach_reply(body: CoachMsgIn, user: dict, rid: str, deadline: float, 
 
 
 @api.get("/coach/history")
-async def coach_history(session_id: str, user: dict = Depends(get_current_user)):
+async def coach_history(session_id: str = Query(pattern=COACH_SESSION_PATTERN), user: dict = Depends(get_current_user)):
     # Newest messages first (so the cap keeps the latest), returned oldest-first as before.
     msgs = await db.coach_messages.find(
         {"user_id": user["id"], "session_id": session_id}, {"_id": 0}
@@ -2723,7 +2784,7 @@ async def seed_demo():
             })
     else:
         # keep password in sync with env
-        if not verify_pw(admin_pw, existing["password_hash"]):
+        if not verify_pw(admin_pw, existing.get("password_hash")):
             await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_pw(admin_pw)}})
 
 async def seed_recurring_demo():
@@ -2832,6 +2893,7 @@ async def root():
 
 app.include_router(api)
 
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,

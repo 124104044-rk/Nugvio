@@ -5,7 +5,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 
-jest.mock("@/lib/api", () => ({ api: { get: jest.fn(), post: jest.fn() } }));
+jest.mock("@/lib/api", () => ({ ...jest.requireActual("@/lib/api"), api: { get: jest.fn(), post: jest.fn() } }));
 jest.mock("react-router-dom", () => ({ useNavigate: () => jest.fn() }));
 
 const { api } = require("@/lib/api");
@@ -266,4 +266,29 @@ test("a cut-off (truncated) reply shows the partial text as an error with Try ag
   expect(api.post.mock.calls[1][1].request_id).toBe(api.post.mock.calls[0][1].request_id);
   expect($("coach-error")).toBeNull();
   expect(text()).toContain("your savings rate is 60%.");
+});
+
+test("the privacy note names the AI provider and the input is capped", async () => {
+  mockGets({ history: () => Promise.resolve({ data: [] }) });
+  await render();
+  expect($("coach-privacy-note").textContent).toContain("Google Gemini");
+  expect($("coach-input").maxLength).toBe(1000);
+});
+
+test("a 422 explains the problem and offers no pointless retry", async () => {
+  mockGets({ history: () => Promise.resolve({ data: [] }) });
+  api.post.mockRejectedValueOnce(Object.assign(new Error("x"), { response: { status: 422, data: { detail: [{ loc: ["body", "text"], msg: "String should have at most 1000 characters" }] } } }));
+  await render();
+  await typeAndSend("hello there");
+  expect($("coach-error").textContent).toContain("at most 1000 characters");
+  expect($("coach-retry")).toBeNull();
+  await typeAndSend("x".repeat(1001));
+  expect(api.post).toHaveBeenCalledTimes(2);
+});
+
+test("an unusable saved session id is replaced", async () => {
+  localStorage.setItem("nugvio_coach_session", "bad id!");
+  mockGets({ history: () => Promise.resolve({ data: [] }) });
+  await render();
+  expect(localStorage.getItem("nugvio_coach_session")).toMatch(/^s-[a-z0-9]+$/);
 });

@@ -6,6 +6,18 @@ require("dotenv").config();
 // Craco sets NODE_ENV=development for start, NODE_ENV=production for build
 const isDevServer = process.env.NODE_ENV !== "production";
 
+// The Content-Security-Policy in vercel.json lists the only backend the browser may call. If
+// REACT_APP_BACKEND_URL points somewhere else, every request would be blocked and the site would
+// look broken, so stop the Vercel build with a clear message instead.
+if (process.env.NODE_ENV === "production" && process.env.REACT_APP_BACKEND_URL) {
+  const origin = new URL(process.env.REACT_APP_BACKEND_URL).origin;
+  if (!JSON.stringify(require("./vercel.json")).includes(origin)) {
+    const msg = `[csp] ${origin} is not in connect-src in frontend/vercel.json. Add it there.`;
+    if (process.env.VERCEL) throw new Error(msg);
+    console.warn(msg);
+  }
+}
+
 // Environment variable overrides
 const config = {
   enableHealthCheck: process.env.ENABLE_HEALTH_CHECK === "true",

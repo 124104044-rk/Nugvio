@@ -296,7 +296,7 @@ def test_passwords_are_never_echoed(env):
     secret_short = "abc12"
     errs = _assert_safe_422(c.post("/api/auth/register", json={
         "email": "second.tester@example.com", "password": secret_short, "name": "T"}), secret_short)
-    assert errs[0]["loc"] == ["body", "password"] and errs[0]["ctx"] == {"min_length": 6}
+    assert errs[0]["loc"] == ["body", "password"] and errs[0]["ctx"] == {"min_length": 8}
     secret = "Sup3rSecretValue!"
     _assert_safe_422(c.post("/api/auth/register", json={
         "email": "not-an-email", "password": secret, "name": "T"}), secret)

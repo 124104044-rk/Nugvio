@@ -1,15 +1,8 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
-import { LOGO_URL } from "@/lib/api";
+import { LOGO_URL, apiErrorMessage } from "@/lib/api";
 import { toast } from "sonner";
-
-function formatErr(d) {
-  if (!d) return "Something went wrong";
-  if (typeof d === "string") return d;
-  if (Array.isArray(d)) return d.map(e => e?.msg || JSON.stringify(e)).join(" ");
-  return d?.msg || JSON.stringify(d);
-}
 
 export default function AuthPage({ mode }) {
   const isLogin = mode === "login";
@@ -30,7 +23,10 @@ export default function AuthPage({ mode }) {
       toast.success(isLogin ? "Welcome back" : "Welcome to NugVio");
       nav("/app");
     } catch (e2) {
-      setErr(formatErr(e2.response?.data?.detail) || e2.message);
+      const status = e2.response?.status;
+      if (isLogin && status === 401) setErr("That email and password don't match. If you signed up with Google, use “Continue with Google” below.");
+      else if (!e2.response) setErr("Couldn't reach the NugVio server. It may be waking up — please try again in a minute.");
+      else setErr(apiErrorMessage(e2));
     } finally { setBusy(false); }
   };
 
@@ -64,20 +60,21 @@ export default function AuthPage({ mode }) {
 
           {!isLogin && (
             <div className="mb-3">
-              <label className="text-xs font-semibold text-[var(--ink-soft)]">Name</label>
-              <input data-testid="auth-name" className="input mt-1" value={name} onChange={e=>setName(e.target.value)} required placeholder="Priya Sharma"/>
+              <label htmlFor="auth-name" className="text-xs font-semibold text-[var(--ink-soft)]">Name</label>
+              <input id="auth-name" data-testid="auth-name" className="input mt-1" value={name} onChange={e=>setName(e.target.value)} required placeholder="Priya Sharma"/>
             </div>
           )}
           <div className="mb-3">
-            <label className="text-xs font-semibold text-[var(--ink-soft)]">Email</label>
-            <input data-testid="auth-email" type="email" className="input mt-1" value={email} onChange={e=>setEmail(e.target.value)} required placeholder="you@example.com"/>
+            <label htmlFor="auth-email" className="text-xs font-semibold text-[var(--ink-soft)]">Email</label>
+            <input id="auth-email" data-testid="auth-email" type="email" className="input mt-1" value={email} onChange={e=>setEmail(e.target.value)} required placeholder="you@example.com"/>
           </div>
           <div className="mb-3">
-            <label className="text-xs font-semibold text-[var(--ink-soft)]">Password</label>
-            <input data-testid="auth-password" type="password" className="input mt-1" value={password} onChange={e=>setPassword(e.target.value)} required minLength={6}/>
+            <label htmlFor="auth-password" className="text-xs font-semibold text-[var(--ink-soft)]">Password</label>
+            <input id="auth-password" data-testid="auth-password" type="password" className="input mt-1" value={password} onChange={e=>setPassword(e.target.value)} required minLength={isLogin ? undefined : 8} maxLength={isLogin ? 1024 : 72} autoComplete={isLogin ? "current-password" : "new-password"}/>
+            {!isLogin && <p className="text-xs text-[var(--ink-soft)] mt-1">At least 8 characters.</p>}
           </div>
 
-          {err && <div className="text-sm text-[var(--coral)] my-2" data-testid="auth-error">{err}</div>}
+          {err && <div className="text-sm text-[var(--coral)] my-2" role="alert" data-testid="auth-error">{err}</div>}
 
           <button data-testid="auth-submit" disabled={busy} className="pill-btn btn-primary w-full mt-2">
             {busy ? "Please wait…" : isLogin ? "Log in" : "Create account"}
