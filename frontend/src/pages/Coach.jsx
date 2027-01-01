@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, apiErrorMessage } from "@/lib/api";
+import { moneyText } from "@/lib/currency";
 import { Send, Bot, User, Sparkles } from "lucide-react";
 
 const SESSION_KEY = "nugvio_coach_session";
@@ -134,7 +135,7 @@ export default function Coach() {
         </div>
       </div>
 
-      <div ref={scrollRef} className="card flex-1 overflow-y-auto p-6 space-y-4" data-testid="coach-messages">
+      <div ref={scrollRef} aria-live="polite" className="card flex-1 overflow-y-auto p-4 md:p-6 space-y-4" data-testid="coach-messages">
         {msgs.length === 0 && (
           <div className="text-center text-[var(--ink-soft)] py-10">
             <Bot size={40} className="mx-auto mb-3" color="#2563EB"/>
@@ -142,7 +143,7 @@ export default function Coach() {
             <div className="text-xs text-[var(--ink-soft)] mt-1">I can see your budgets, debts, goals and investments — so I'll answer with your real numbers.</div>
             <div className="mt-6 flex flex-wrap gap-2 justify-center">
               {suggestions.map((s,i) => (
-                <button key={i} onClick={()=>send(s)} className="pill-btn btn-ghost text-sm" data-testid={`coach-suggestion-${i}`}>{s}</button>
+                <button key={i} onClick={()=>send(s)} className="pill-btn btn-ghost text-sm" data-testid={`coach-suggestion-${i}`}>{moneyText(s)}</button>
               ))}
             </div>
           </div>
@@ -151,7 +152,7 @@ export default function Coach() {
           <div key={m.id} className={`flex gap-3 ${m.role==='user' ? 'justify-end' : ''}`}>
             {m.role==='coach' && <div className="p-2 h-9 w-9 rounded-full bg-slate-100 flex items-center justify-center"><Bot size={16} color="#2563EB"/></div>}
             <div className={`max-w-[70%] p-4 rounded-2xl ${m.role==='user' ? 'bg-[var(--ink)] text-white rounded-br-sm' : 'bg-slate-50 border-l-4 border-[var(--orange)] rounded-bl-sm'}`}>
-              <div className="text-sm whitespace-pre-wrap leading-relaxed" data-testid={m.error ? "coach-error" : undefined}>{m.text}</div>
+              <div className="text-sm whitespace-pre-wrap leading-relaxed" data-testid={m.error ? "coach-error" : undefined}>{moneyText(m.text)}</div>
               {m.role==='coach' && m.error && m.retry && (
                 <div className="mt-3">
                   <button data-testid="coach-retry" disabled={busy} onClick={()=>send(undefined, m)} className="pill-btn btn-ghost text-xs">
@@ -163,7 +164,7 @@ export default function Coach() {
                 <div className="mt-3 flex flex-wrap gap-2">
                   {m.actions.map((a, i) => (
                     <button key={i} data-testid={`coach-action-${i}`} onClick={()=>nav(a.route)} className="pill-btn btn-primary text-xs">
-                      {a.label} →
+                      {moneyText(a.label)} →
                     </button>
                   ))}
                 </div>

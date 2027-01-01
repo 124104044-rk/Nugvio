@@ -233,6 +233,15 @@ def forecast_cashflow(today: date, balance: Optional[float], spending: list, rec
     }
 
 
+# ------------------ FORMATTING ------------------
+def rupees(amount: float) -> str:
+    """Whole rupees with Indian commas: 150000 -> "₹1,50,000"."""
+    n = int(round(amount))
+    head, tail = str(abs(n))[:-3], str(abs(n))[-3:]
+    head = re.sub(r"(?<=\d)(?=(?:\d\d)+$)", ",", head)
+    return ("-" if n < 0 else "") + "₹" + (f"{head},{tail}" if head else tail)
+
+
 # ------------------ CATEGORIES ------------------
 CATEGORIES = ["Food", "Travel", "Shopping", "Bills", "Healthcare", "Entertainment", "Rent", "EMI", "Education",
               "Investments", "Other"]

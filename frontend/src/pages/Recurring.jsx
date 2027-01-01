@@ -1,57 +1,71 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { inr, sym } from "@/lib/currency";
+import { categoryColor, EXPENSE_CATEGORIES, INCOME_SOURCES } from "@/lib/categories";
+import { daysFromToday, showDate } from "@/lib/dates";
+import { attempt, confirmDelete, useLoad } from "@/lib/useLoad";
+import LoadStatus from "@/components/LoadStatus";
 import { toast } from "sonner";
 import { Plus, Trash2, Play, Pause, Zap, CalendarDays } from "lucide-react";
 
-const CATEGORIES = ["Food","Travel","Shopping","Bills","Healthcare","Entertainment","Rent","Investments","Other"];
-const CAT_COLOR = {Food:'#F97316', Travel:'#2563EB', Shopping:'#F43F5E', Bills:'#0EA5E9', Healthcare:'#16A34A', Entertainment:'#A855F7', Rent:'#0F172A', Investments:'#16A34A', Other:'#64748B'};
+const EMPTY = { items: [], monthly_committed: 0 };
 
 export default function Recurring() {
-  const [data, setData] = useState({ items: [], monthly_committed: 0 });
+  const page = useLoad("/recurring");
+  const data = page.data || EMPTY;
+  const load = page.reload;
+  const [type, setType] = useState("expense");
   const [name, setName] = useState("");
   const [amt, setAmt] = useState("");
   const [cat, setCat] = useState("Bills");
   const [freq, setFreq] = useState("monthly");
-  const [nd, setNd] = useState(new Date(Date.now()+86400000).toISOString().slice(0,10));
+  const [nd, setNd] = useState(daysFromToday(1));
+  const [busy, setBusy] = useState(false); // true while posting, so a double-tap can't post twice
 
-  const load = async () => setData((await api.get("/recurring")).data);
-  useEffect(() => { load(); }, []);
-
+  const pickType = (t) => { setType(t); setCat(t === "income" ? "Salary" : "Bills"); };
   const add = async (e) => {
     e.preventDefault();
-    if (!name || !amt) return;
-    await api.post("/recurring", { name, amount: parseFloat(amt), category: cat, frequency: freq, next_due: nd });
+    if (!name.trim() || !amt || !nd) { toast.error("Add a name, an amount and the next date."); return; }
+    const ok = await attempt(() => api.post("/recurring", { name, amount: parseFloat(amt), category: cat, frequency: freq, next_due: nd, type }),
+      "Couldn't save this. Please try again.");
+    if (!ok) return;
     setName(""); setAmt("");
-    toast.success("Recurring added");
+    toast.success(type === "income" ? "Recurring income added" : "Recurring payment added");
     load();
   };
-  const toggle = async (r) => { await api.patch(`/recurring/${r.id}`, { active: !r.active }); load(); };
-  const del = async (id) => { await api.delete(`/recurring/${id}`); load(); };
+  const toggle = async (r) => { if (await attempt(() => api.patch(`/recurring/${r.id}`, { active: !r.active }), "Couldn't update this.")) load(); };
+  const del = async (r) => {
+    if (confirmDelete(`"${r.name}"`) && await attempt(() => api.delete(`/recurring/${r.id}`), "Couldn't delete this.")) load();
+  };
   const post = async (id) => {
-    const { data } = await api.post(`/recurring/${id}/post`);
-    toast.success(`Posted ₹${Math.round(data.expense.amount)} · next due ${data.next_due}`);
-    load();
+    setBusy(true);
+    const d = await attempt(() => api.post(`/recurring/${id}/post`), "Couldn't add this to your transactions.");
+    if (d) toast.success(`Added ${inr(d.expense.amount)} to transactions. Next: ${showDate(d.next_due)}`);
+    await load();
+    setBusy(false);
   };
   const runAll = async () => {
-    const { data } = await api.post("/recurring/run-due");
-    if (data.posted) toast.success(`${data.posted} recurring transaction(s) posted`);
-    else toast.info("Nothing due right now");
-    load();
+    setBusy(true);
+    const d = await attempt(() => api.post("/recurring/run-due"), "Couldn't post what's due.");
+    if (d?.posted) toast.success(`${d.posted} transaction${d.posted === 1 ? "" : "s"} added`);
+    else if (d) toast.info("Nothing due right now");
+    await load();
+    setBusy(false);
   };
 
   const dueCount = data.items.filter(i => i.is_due).length;
 
   return (
     <div className="space-y-6">
-      <div className="flex items-end justify-between">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-4xl font-bold">Recurring</h1>
-          <p className="text-[var(--ink-soft)] mt-1">Subscriptions, rent, SIPs. Track the money that leaves without asking.</p>
+          <p className="text-[var(--ink-soft)] mt-1">Rent, EMIs, fees, subscriptions and the income you expect.</p>
         </div>
-        <button data-testid="recurring-run-all" onClick={runAll} className="pill-btn btn-primary inline-flex items-center gap-2"><Zap size={16}/> Post due now {dueCount ? `(${dueCount})` : ""}</button>
+        <button data-testid="recurring-run-all" onClick={runAll} disabled={busy} className="pill-btn btn-primary inline-flex items-center gap-2"><Zap size={16}/> Post due now {dueCount ? `(${dueCount})` : ""}</button>
       </div>
 
+      <LoadStatus {...page} />
       <div className="grid md:grid-cols-3 gap-4">
         <div className="card p-5" data-testid="recurring-stat-total">
           <div className="text-xs text-[var(--ink-soft)]">Total active</div>
@@ -59,7 +73,7 @@ export default function Recurring() {
         </div>
         <div className="card p-5" data-testid="recurring-stat-monthly">
           <div className="text-xs text-[var(--ink-soft)]">Monthly commitment</div>
-          <div className="text-3xl font-bold" style={{color:'var(--coral)'}}>₹{Math.round(data.monthly_committed).toLocaleString('en-IN')}</div>
+          <div className="text-3xl font-bold" style={{color:'var(--coral)'}}>{inr(data.monthly_committed)}</div>
         </div>
         <div className={`card p-5 ${dueCount ? 'nudge-orange' : 'nudge-green'}`} data-testid="recurring-stat-due">
           <div className="text-xs text-[var(--ink-soft)]">Due today or overdue</div>
@@ -68,16 +82,20 @@ export default function Recurring() {
       </div>
 
       <form onSubmit={add} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="recurring-form">
-        <input data-testid="rec-name" className="input md:col-span-3" placeholder="Netflix, Rent, SIP…" value={name} onChange={e=>setName(e.target.value)} />
-        <input data-testid="rec-amount" className="input md:col-span-2" type="number" step="0.01" placeholder="₹ amount" value={amt} onChange={e=>setAmt(e.target.value)} />
-        <select data-testid="rec-category" className="input md:col-span-2" value={cat} onChange={e=>setCat(e.target.value)}>{CATEGORIES.map(c=><option key={c}>{c}</option>)}</select>
-        <select data-testid="rec-frequency" className="input md:col-span-2" value={freq} onChange={e=>setFreq(e.target.value)}>
+        <div className="md:col-span-12 flex gap-1">
+          <button type="button" aria-pressed={type === "expense"} data-testid="rec-type-expense" onClick={() => pickType("expense")} className={`pill-btn text-xs px-3 py-1.5 ${type === "expense" ? "btn-primary" : "btn-ghost"}`}>Money out</button>
+          <button type="button" aria-pressed={type === "income"} data-testid="rec-type-income" onClick={() => pickType("income")} className={`pill-btn text-xs px-3 py-1.5 ${type === "income" ? "btn-primary" : "btn-ghost"}`}>Money in</button>
+        </div>
+        <input data-testid="rec-name" className="input md:col-span-3" aria-label="Name" maxLength={200} placeholder={type === "income" ? "Salary, allowance…" : "Rent, EMI, Netflix…"} value={name} onChange={e=>setName(e.target.value)} />
+        <input data-testid="rec-amount" className="input md:col-span-2" aria-label="Amount" type="number" min="0.01" step="0.01" placeholder={`${sym()} amount`} value={amt} onChange={e=>setAmt(e.target.value)} />
+        <select data-testid="rec-category" className="input md:col-span-2" value={cat} onChange={e=>setCat(e.target.value)} aria-label="Category">{(type === "income" ? INCOME_SOURCES : EXPENSE_CATEGORIES).map(c=><option key={c}>{c}</option>)}</select>
+        <select aria-label="How often" data-testid="rec-frequency" className="input md:col-span-2" value={freq} onChange={e=>setFreq(e.target.value)}>
           <option value="daily">Daily</option>
           <option value="weekly">Weekly</option>
           <option value="monthly">Monthly</option>
         </select>
-        <input data-testid="rec-next-due" className="input md:col-span-2" type="date" value={nd} onChange={e=>setNd(e.target.value)} />
-        <button data-testid="rec-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center gap-2"><Plus size={16}/></button>
+        <input aria-label="Next date" data-testid="rec-next-due" className="input md:col-span-2" type="date" value={nd} onChange={e=>setNd(e.target.value)} />
+        <button aria-label="Add recurring item" data-testid="rec-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center gap-2"><Plus size={16}/></button>
       </form>
 
       <div className="card p-0 overflow-x-auto" data-testid="recurring-list">
@@ -97,21 +115,21 @@ export default function Recurring() {
               {r.is_due && <div className="text-xs font-semibold" style={{color:'var(--orange)'}}>Due now</div>}
             </div>
             <div className="col-span-2">
-              <span className="chip"><span className="tag-dot" style={{background: CAT_COLOR[r.category] || '#64748B'}}/>{r.category}</span>
+              <span className="chip"><span className="tag-dot" style={{background: categoryColor(r.category)}}/>{r.category}</span>
             </div>
             <div className="col-span-2 text-sm capitalize flex items-center gap-1"><CalendarDays size={14}/> {r.frequency}</div>
-            <div className="col-span-2 text-sm">{r.next_due}</div>
-            <div className="col-span-1 text-right font-bold">{inr(r.amount)}</div>
+            <div className="col-span-2 text-sm">{showDate(r.next_due)}</div>
+            <div className="col-span-1 text-right font-bold" style={{color: r.type === "income" ? "#15803D" : "inherit"}}>{r.type === "income" ? "+" : ""}{inr(r.amount)}</div>
             <div className="col-span-2 flex justify-end gap-1">
-              <button data-testid={`rec-post-${r.id}`} onClick={()=>post(r.id)} disabled={!r.active} className="p-2 rounded-full hover:bg-slate-100" title="Post now"><Play size={16} color="#2563EB"/></button>
-              <button data-testid={`rec-toggle-${r.id}`} onClick={()=>toggle(r)} className="p-2 rounded-full hover:bg-slate-100" title={r.active?"Pause":"Resume"}>
+              <button data-testid={`rec-post-${r.id}`} onClick={()=>post(r.id)} disabled={!r.active || busy} className="p-2 rounded-full hover:bg-slate-100" title="Add to transactions now" aria-label={`Add ${r.name} to transactions now`}><Play size={16} color="#2563EB"/></button>
+              <button data-testid={`rec-toggle-${r.id}`} onClick={()=>toggle(r)} className="p-2 rounded-full hover:bg-slate-100" title={r.active?"Pause":"Resume"} aria-label={`${r.active ? "Pause" : "Resume"} ${r.name}`}>
                 {r.active ? <Pause size={16}/> : <Play size={16} color="#16A34A"/>}
               </button>
-              <button data-testid={`rec-del-${r.id}`} onClick={()=>del(r.id)} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
+              <button data-testid={`rec-del-${r.id}`} onClick={()=>del(r)} aria-label={`Delete ${r.name}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
             </div>
           </div>
         ))}
-        {data.items.length===0 && <div className="p-6 text-[var(--ink-soft)]">No recurring transactions yet.</div>}
+        {page.data && data.items.length===0 && <div className="p-6 text-[var(--ink-soft)]">No recurring transactions yet.</div>}
         </div>
       </div>
     </div>

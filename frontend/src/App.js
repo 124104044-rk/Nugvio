@@ -1,31 +1,34 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import "@/App.css";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { ThemeProvider } from "@/lib/theme";
 import { Toaster } from "sonner";
 import AuthCallback from "@/components/AuthCallback";
+import ErrorBoundary from "@/components/ErrorBoundary";
 
 import Landing from "@/pages/Landing";
 import AuthPage from "@/pages/Auth";
 import AppShell from "@/components/AppShell";
-import Dashboard from "@/pages/Dashboard";
-import Expenses from "@/pages/Expenses";
-import Recurring from "@/pages/Recurring";
-import Budgets from "@/pages/Budgets";
-import Goals from "@/pages/Goals";
-import Coach from "@/pages/Coach";
-import Debts from "@/pages/Debts";
-import Learn from "@/pages/Learn";
-import Tax from "@/pages/Tax";
-import Cashflow from "@/pages/Cashflow";
-import Rewards from "@/pages/Rewards";
-import Investments from "@/pages/Investments";
-import ActionCenter from "@/pages/ActionCenter";
-import NetWorth from "@/pages/NetWorth";
-import Emergency from "@/pages/Emergency";
-import Recap from "@/pages/Recap";
-import SettingsPage from "@/pages/Settings";
+
+// Each page downloads only when it is opened, so the first screen loads faster.
+const Dashboard = lazy(() => import("@/pages/Dashboard"));
+const Expenses = lazy(() => import("@/pages/Expenses"));
+const Recurring = lazy(() => import("@/pages/Recurring"));
+const Budgets = lazy(() => import("@/pages/Budgets"));
+const Goals = lazy(() => import("@/pages/Goals"));
+const Coach = lazy(() => import("@/pages/Coach"));
+const Debts = lazy(() => import("@/pages/Debts"));
+const Learn = lazy(() => import("@/pages/Learn"));
+const Tax = lazy(() => import("@/pages/Tax"));
+const Cashflow = lazy(() => import("@/pages/Cashflow"));
+const Rewards = lazy(() => import("@/pages/Rewards"));
+const Investments = lazy(() => import("@/pages/Investments"));
+const ActionCenter = lazy(() => import("@/pages/ActionCenter"));
+const NetWorth = lazy(() => import("@/pages/NetWorth"));
+const Emergency = lazy(() => import("@/pages/Emergency"));
+const Recap = lazy(() => import("@/pages/Recap"));
+const SettingsPage = lazy(() => import("@/pages/Settings"));
 
 // Shown while the saved session is being checked. The free backend sleeps when idle and
 // can take up to a minute to wake, so explain the wait instead of a bare "Loading…".
@@ -44,7 +47,18 @@ function StartupLoading() {
   );
 }
 
+// key={pathname} in Protected gives every page a fresh error boundary, so one broken page
+// doesn't stop the others from opening.
+function Page({ children }) {
+  return (
+    <ErrorBoundary>
+      <Suspense fallback={<p className="text-sm text-[var(--ink-soft)]" role="status">Loading…</p>}>{children}</Suspense>
+    </ErrorBoundary>
+  );
+}
+
 function Protected({ children }) {
+  const { pathname } = useLocation();
   const { user, authError, refresh } = useAuth();
   if (user === null && authError) {
     return (
@@ -59,7 +73,11 @@ function Protected({ children }) {
   if (user === null) return <StartupLoading />;
   // Logged-out / expired / signed-out users land on the home page, not the login form.
   if (user === false) return <Navigate to="/" replace />;
-  return <AppShell>{children}</AppShell>;
+  return (
+    <AppShell>
+      <Page key={pathname}>{children}</Page>
+    </AppShell>
+  );
 }
 
 function AppRoutes() {

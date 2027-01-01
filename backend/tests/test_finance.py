@@ -164,3 +164,9 @@ def test_overdue_and_repeating_items():
     ("coaching class", "Education"), ("Vi recharge", "Bills"), ("bus tickets", "Travel"), ("", None)])
 def test_categorize(text, cat):
     assert f.categorize(text) == cat
+
+
+@pytest.mark.parametrize("n,text", [(0, "₹0"), (999, "₹999"), (1000, "₹1,000"), (99999.6, "₹1,00,000"),
+                                    (150000, "₹1,50,000"), (12345678, "₹1,23,45,678"), (-4500, "-₹4,500")])
+def test_rupees_uses_indian_commas(n, text):
+    assert f.rupees(n) == text

@@ -150,6 +150,22 @@ def test_forecast_uses_recorded_money(app):
     assert app.get("/alerts")["alerts"][0]["id"] == "risk-balance"
 
 
+def test_alerts_warn_about_a_short_month_and_bills_due_soon(app):
+    app.post("/recurring", name="Allowance", amount=5000, category="Allowance", frequency="monthly", next_due=app.day(6), type="income")
+    app.post("/recurring", name="PG Rent", amount=12000, category="Rent", frequency="monthly", next_due=app.day(2))
+    app.post("/recurring", name="Later", amount=1, category="Bills", frequency="monthly", next_due=app.day(9))
+    alerts = {a["id"]: a for a in app.get("/alerts")["alerts"]}
+    assert alerts["upcoming-bills"]["message"] == "PG Rent (₹12,000)."
+    assert "₹7,001" in alerts["risk-month"]["message"]
+
+
+def test_rewards_learn_and_profile(app):
+    assert app.get("/auth/me")["has_password"] is True
+    assert app.post("/lessons/complete", lesson_id="l1", score=100) == {"earned_points": 30}
+    assert app.post("/lessons/complete", lesson_id="l1", score=100) == {"already_completed": True}
+    app.post("/rewards/redeem/amz-100", 400)
+
+
 def test_emergency_target_for_a_new_user_is_not_divided_by_three(app):
     app.post("/expenses", description="Rent", amount=9000, category="Rent")
     assert app.get("/emergency-fund?months=6")["recommended"] == 54000

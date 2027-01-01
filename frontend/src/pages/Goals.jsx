@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, apiErrorMessage } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { inr, sym } from "@/lib/currency";
+import { daysFromToday, showDate } from "@/lib/dates";
+import { confirmDelete } from "@/lib/useLoad";
 import { toast } from "sonner";
 import { Plus, Trash2, Target, Zap } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -60,8 +62,9 @@ export default function Goals() {
     }
   };
 
-  const del = async (id) => {
-    try { await api.delete(`/goals/${id}`); load(); }
+  const del = async (g) => {
+    if (!confirmDelete(`"${g.title}"`)) return;
+    try { await api.delete(`/goals/${g.id}`); load(); }
     catch (e) { toast.error(apiErrorMessage(e, "Couldn't delete the goal. Please try again.")); }
   };
 
@@ -81,7 +84,7 @@ export default function Goals() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-end justify-between">
+      <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <h1 className="text-4xl font-bold">Goals</h1>
           <p className="text-[var(--ink-soft)] mt-1">Pick your dream. Autopilot tells you if you'll make it.</p>
@@ -90,9 +93,9 @@ export default function Goals() {
       </div>
 
       <form onSubmit={add} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="goal-form">
-        <input data-testid="goal-title" className="input md:col-span-5" placeholder="MacBook, Bali trip, MBA…" value={title} onChange={e=>setTitle(e.target.value)} />
-        <input data-testid="goal-target" className="input md:col-span-3" type="number" step="1" placeholder="Target ₹" value={tgt} onChange={e=>setTgt(e.target.value)} />
-        <input data-testid="goal-date" className="input md:col-span-2" type="date" value={date} onChange={e=>setDate(e.target.value)} />
+        <input data-testid="goal-title" className="input md:col-span-5" aria-label="Goal" maxLength={200} placeholder="MacBook, Bali trip, MBA…" value={title} onChange={e=>setTitle(e.target.value)} />
+        <input data-testid="goal-target" className="input md:col-span-3" aria-label="Target amount" type="number" min="1" step="1" placeholder={`Target ${sym()}`} value={tgt} onChange={e=>setTgt(e.target.value)} />
+        <input aria-label="Target date" min={daysFromToday(1)} data-testid="goal-date" className="input md:col-span-2" type="date" value={date} onChange={e=>setDate(e.target.value)} />
         <button data-testid="goal-submit" className="pill-btn btn-primary md:col-span-2 flex items-center justify-center gap-2"><Plus size={16}/> Add</button>
       </form>
 
@@ -111,9 +114,9 @@ export default function Goals() {
                     <span className="text-xs font-bold px-2 py-0.5 rounded-full" style={{background: S.bg, color: S.color}} data-testid={`goal-status-${g.id}`}>{S.label}</span>
                   </div>
                   <div className="text-2xl font-bold mt-2">{g.title}</div>
-                  <div className="text-sm text-[var(--ink-soft)]">by {new Date(g.target_date).toLocaleDateString()}</div>
+                  <div className="text-sm text-[var(--ink-soft)]">by {showDate(g.target_date)}</div>
                 </div>
-                <button onClick={()=>del(g.id)} data-testid={`goal-del-${g.id}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
+                <button onClick={()=>del(g)} aria-label={`Delete ${g.title}`} data-testid={`goal-del-${g.id}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
               </div>
 
               <div className="mt-4 h-3 rounded-full bg-slate-100">
@@ -132,10 +135,10 @@ export default function Goals() {
               <div className="mt-3 card p-3" data-testid={`goal-autopilot-${g.id}`}>
                 <div className="flex items-center gap-1.5 text-xs uppercase tracking-wider font-bold text-[var(--ink-soft)]"><Zap size={12}/> Autopilot</div>
                 <div className="grid grid-cols-12 gap-2 mt-2">
-                  <input data-testid={`goal-commit-${g.id}`} className="input col-span-4 text-sm" type="number" placeholder="₹/month"
+                  <input data-testid={`goal-commit-${g.id}`} className="input col-span-4 text-sm" aria-label={`Monthly amount for ${g.title}`} type="number" min="0" placeholder={`${sym()}/month`}
                     value={p.commit !== undefined ? p.commit : (g.monthly_commit || "")}
                     onChange={e=>setPilot({...pilot, [g.id]: {...p, commit: e.target.value}})}/>
-                  <select data-testid={`goal-sip-${g.id}`} className="input col-span-5 text-sm"
+                  <select aria-label={`SIP linked to ${g.title}`} data-testid={`goal-sip-${g.id}`} className="input col-span-5 text-sm"
                     value={p.sip !== undefined ? p.sip : (g.linked_sip_id || "")}
                     onChange={e=>setPilot({...pilot, [g.id]: {...p, sip: e.target.value}})}>
                     <option value="">No SIP linked</option>
@@ -157,7 +160,7 @@ export default function Goals() {
               </div>
 
               <div className="flex gap-2 mt-4">
-                <input data-testid={`contrib-input-${g.id}`} className="input" placeholder="₹ contribute" type="number" value={contribution[g.id]||""} onChange={e=>setContribution({...contribution, [g.id]: e.target.value})}/>
+                <input data-testid={`contrib-input-${g.id}`} className="input" aria-label={`Add money to ${g.title}`} placeholder={`${sym()} add`} type="number" min="1" value={contribution[g.id]||""} onChange={e=>setContribution({...contribution, [g.id]: e.target.value})}/>
                 <button data-testid={`contrib-btn-${g.id}`} onClick={()=>contribute(g.id)} className="pill-btn btn-orange whitespace-nowrap">Save →</button>
               </div>
             </div>

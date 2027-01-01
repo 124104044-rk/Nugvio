@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { useLoad } from "@/lib/useLoad";
+import { moneyText } from "@/lib/currency";
+import LoadStatus from "@/components/LoadStatus";
 import { Link } from "react-router-dom";
 import { AlertTriangle, TrendingUp, Info, PartyPopper, ArrowRight, Sparkles } from "lucide-react";
 
@@ -11,15 +12,10 @@ const SEV = {
 };
 
 export default function ActionCenter() {
-  const [data, setData] = useState(null);
-  const [breakdown, setBreakdown] = useState(null);
-
-  useEffect(() => {
-    (async () => {
-      const [a, b] = await Promise.all([api.get("/action-center"), api.get("/health-score/breakdown")]);
-      setData(a.data); setBreakdown(b.data);
-    })();
-  }, []);
+  const insights = useLoad("/action-center");
+  const score = useLoad("/health-score/breakdown");
+  const data = insights.data;
+  const breakdown = score.data;
 
   return (
     <div className="space-y-6">
@@ -29,18 +25,22 @@ export default function ActionCenter() {
         <p className="text-[var(--ink-soft)] mt-1">Every insight comes with one clear action. Do them, watch your score climb.</p>
       </div>
 
+      {(insights.error || score.error) && (
+        <LoadStatus error={insights.error || score.error} loading={insights.loading || score.loading} reload={() => { insights.reload(); score.reload(); }} />
+      )}
+
       <div className="grid lg:grid-cols-3 gap-5">
         <div className="lg:col-span-2 space-y-3" data-testid="action-insights">
           {(data?.insights ?? []).map((ins, i) => {
             const S = SEV[ins.severity] || SEV.low;
             return (
               <div key={ins.id} className={`card p-5 ${S.cls} animate-slide`} style={{ animationDelay: `${i * 40}ms` }} data-testid={`insight-${ins.id}`}>
-                <div className="flex items-start gap-3">
+                <div className="flex flex-wrap sm:flex-nowrap items-start gap-3">
                   <div className="p-2 rounded-full bg-white border border-[var(--border)]"><S.icon size={18} color={S.color} /></div>
-                  <div className="flex-1">
+                  <div className="flex-1 min-w-[200px]">
                     <div className="text-xs uppercase tracking-wider font-semibold" style={{ color: S.color }}>{S.label}</div>
-                    <div className="text-lg font-semibold mt-0.5">{ins.title}</div>
-                    <div className="text-sm text-[var(--ink-soft)] mt-1">{ins.message}</div>
+                    <div className="text-lg font-semibold mt-0.5">{moneyText(ins.title)}</div>
+                    <div className="text-sm text-[var(--ink-soft)] mt-1">{moneyText(ins.message)}</div>
                   </div>
                   <Link to={ins.route} className="pill-btn btn-primary text-sm whitespace-nowrap inline-flex items-center gap-1.5" data-testid={`action-btn-${ins.id}`}>
                     {ins.action_label} <ArrowRight size={14} />
@@ -49,7 +49,7 @@ export default function ActionCenter() {
               </div>
             );
           })}
-          {!data && <div className="card p-6 text-[var(--ink-soft)]">Analyzing your money…</div>}
+          {!data && insights.loading && <div className="card p-6 text-[var(--ink-soft)]">Analyzing your money…</div>}
         </div>
 
         <div className="space-y-5">
@@ -72,9 +72,15 @@ export default function ActionCenter() {
                 </div>
               ))}
             </div>
+            {breakdown?.missing?.length > 0 && (
+              <p className="text-xs text-[var(--ink-soft)] mt-4" data-testid="score-missing">
+                Based only on what you've added. Still missing: {breakdown.missing.join(", ")}.
+              </p>
+            )}
+            <p className="text-xs text-[var(--ink-soft)] mt-2">This is NugVio's own learning score. It is not a credit score.</p>
           </div>
 
-          <div className="card p-6" style={{ background: "#EFF6FF", borderColor: "#BFDBFE" }} data-testid="score-target-card">
+          {breakdown && <div className="card p-6" style={{ background: "#EFF6FF", borderColor: "#BFDBFE" }} data-testid="score-target-card">
             <div className="flex items-center gap-2 font-semibold"><Sparkles size={16} color="#2563EB" /> Get to {breakdown?.target ?? 80}</div>
             <p className="text-sm text-[var(--ink-soft)] mt-1">Complete these {breakdown?.actions?.length ?? 3} actions to raise your score:</p>
             <div className="mt-3 space-y-2">
@@ -82,8 +88,8 @@ export default function ActionCenter() {
                 <div key={i} className="card p-3 bg-white" data-testid={`score-action-${i}`}>
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="text-sm font-semibold">{a.title}</div>
-                      <div className="text-xs text-[var(--ink-soft)] mt-0.5">{a.message}</div>
+                      <div className="text-sm font-semibold">{moneyText(a.title)}</div>
+                      <div className="text-xs text-[var(--ink-soft)] mt-0.5">{moneyText(a.message)}</div>
                       <div className="text-xs font-semibold mt-1" style={{ color: "#16A34A" }}>up to +{a.potential_gain} pts ({a.component})</div>
                     </div>
                     <Link to={a.route} className="pill-btn btn-ghost text-xs whitespace-nowrap">{a.label}</Link>
@@ -91,7 +97,7 @@ export default function ActionCenter() {
                 </div>
               ))}
             </div>
-          </div>
+          </div>}
         </div>
       </div>
     </div>

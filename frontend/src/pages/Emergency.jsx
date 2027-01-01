@@ -1,42 +1,39 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { inr, sym } from "@/lib/currency";
+import { daysFromToday } from "@/lib/dates";
+import { attempt, useLoad } from "@/lib/useLoad";
+import LoadStatus from "@/components/LoadStatus";
 import { toast } from "sonner";
 import { ShieldCheck, ShieldAlert, Plus } from "lucide-react";
 
-
-const DEFAULT_MONTHS = 6;
-
 export default function Emergency() {
-  const [months, setMonths] = useState(DEFAULT_MONTHS);
-  const [d, setD] = useState(null);
+  const [months, setM] = useState(6);
+  const page = useLoad(`/emergency-fund?months=${months}`);
+  const d = page.data;
+  const load = page.reload;
   const [amt, setAmt] = useState("");
 
-  // Stable fetcher (uses only the state setter), so the mount effect runs exactly once.
-  const fetchFund = useCallback(async (m) => setD((await api.get(`/emergency-fund?months=${m}`)).data), []);
-  const load = (m = months) => fetchFund(m);
-  useEffect(() => { fetchFund(DEFAULT_MONTHS); }, [fetchFund]);
-
-  const setM = (m) => { setMonths(m); load(m); };
-
   const createGoal = async () => {
-    const target = Math.max(10000, Math.round(d.recommended));
-    const date = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10);
-    await api.post("/goals", { title: "Emergency Fund", target_amount: target, target_date: date, icon: "shield" });
+    const ok = await attempt(() => api.post("/goals", { title: "Emergency Fund", target_amount: Math.max(10000, Math.round(d.recommended)), target_date: daysFromToday(365), icon: "shield" }),
+      "Couldn't create the goal. Please try again.");
+    if (!ok) return;
     toast.success("Emergency Fund goal created");
     load();
   };
 
   const contribute = async () => {
     const v = parseFloat(amt);
-    if (!v || !d?.goal_id) return;
-    const { data } = await api.post(`/goals/${d.goal_id}/contribute`, { amount: v });
+    if (!(v > 0) || !d?.goal_id) return;
+    const data = await attempt(() => api.post(`/goals/${d.goal_id}/contribute`, { amount: v }), "Couldn't add the money. Please try again.");
+    if (!data) return;
     setAmt("");
-    toast.success(`+${data.earned_points} NugPoints — fund topped up`);
+    toast.success(data.earned_points ? `+${data.earned_points} NugPoints. Fund topped up` : "Fund topped up");
     load();
   };
 
-  const healthy = d && d.gap === 0;
+  const healthy = !!d?.has_data && d.gap === 0;
 
   return (
     <div className="space-y-6">
@@ -45,38 +42,48 @@ export default function Emergency() {
         <p className="text-[var(--ink-soft)] mt-1">Your shield against job loss, medical bills, or life surprises.</p>
       </div>
 
-      <div className="flex items-center gap-2">
+      <LoadStatus {...page} />
+
+      <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm text-[var(--ink-soft)]">Cover</span>
         {[3, 6, 9, 12].map((m) => (
-          <button key={m} data-testid={`ef-months-${m}`} onClick={() => setM(m)} className={`pill-btn text-sm ${months === m ? "btn-primary" : "btn-ghost"}`}>{m} months</button>
+          <button key={m} aria-pressed={months === m} data-testid={`ef-months-${m}`} onClick={() => setM(m)} className={`pill-btn text-sm ${months === m ? "btn-primary" : "btn-ghost"}`}>{m} months</button>
         ))}
         <span className="text-sm text-[var(--ink-soft)]">of essentials</span>
       </div>
 
-      <div className="grid md:grid-cols-4 gap-4">
+      {d && !d.has_data && (
+        <div className="card p-5 nudge-blue" data-testid="ef-no-data">
+          <div className="font-semibold">Record some spending to get your target</div>
+          <p className="text-sm text-[var(--ink-soft)] mt-1">The recommended amount is based on what you actually spend on rent, food, bills and other essentials.</p>
+          <Link to="/app/expenses" className="pill-btn btn-primary text-sm inline-block mt-3">Add expenses</Link>
+        </div>
+      )}
+
+      {d && <div className="grid md:grid-cols-4 gap-4">
         <div className="card p-5" data-testid="ef-essentials">
           <div className="text-xs text-[var(--ink-soft)]">Monthly essential expenses</div>
-          <div className="text-3xl font-bold">{inr(d?.monthly_essentials ?? 0)}</div>
-          <div className="text-xs text-[var(--ink-soft)] mt-1">Rent, bills, food, healthcare</div>
+          <div className="text-3xl font-bold">{d.has_data ? inr(d.monthly_essentials) : "–"}</div>
+          <div className="text-xs text-[var(--ink-soft)] mt-1">Averaged from your spending over up to 3 months</div>
         </div>
         <div className="card p-5" data-testid="ef-recommended">
           <div className="text-xs text-[var(--ink-soft)]">Recommended fund ({months} mo)</div>
-          <div className="text-3xl font-bold">{inr(d?.recommended ?? 0)}</div>
+          <div className="text-3xl font-bold">{d.has_data ? inr(d.recommended) : "–"}</div>
         </div>
         <div className="card p-5" data-testid="ef-current">
           <div className="text-xs text-[var(--ink-soft)]">Current fund</div>
           <div className="text-3xl font-bold" style={{ color: "#16A34A" }}>{inr(d?.current ?? 0)}</div>
-          <div className="text-xs text-[var(--ink-soft)] mt-1">{d?.coverage_pct ?? 0}% covered</div>
+          {d.has_data && <div className="text-xs text-[var(--ink-soft)] mt-1">{d.coverage_pct}% covered</div>}
         </div>
         <div className={`card p-5 ${healthy ? "nudge-green" : "nudge-orange"}`} data-testid="ef-gap">
           <div className="text-xs text-[var(--ink-soft)] flex items-center gap-1">
             {healthy ? <ShieldCheck size={14} color="#16A34A" /> : <ShieldAlert size={14} color="#F97316" />} Gap
           </div>
-          <div className="text-3xl font-bold" style={{ color: healthy ? "#16A34A" : "#F97316" }}>{inr(d?.gap ?? 0)}</div>
+          <div className="text-3xl font-bold" style={{ color: healthy ? "#16A34A" : "#F97316" }}>{d.has_data ? inr(d.gap) : "–"}</div>
         </div>
-      </div>
+      </div>}
 
-      <div className="card p-6" data-testid="ef-progress">
+      {d?.has_data && <div className="card p-6" data-testid="ef-progress">
         <div className="flex justify-between text-sm mb-2">
           <span className="font-semibold">Progress toward {months}-month cushion</span>
           <span className="text-[var(--ink-soft)]">{inr(d?.current ?? 0)} / {inr(d?.recommended ?? 0)}</span>
@@ -84,7 +91,7 @@ export default function Emergency() {
         <div className="h-4 rounded-full bg-slate-100 overflow-hidden">
           <div className="h-full rounded-full" style={{ width: `${d?.coverage_pct ?? 0}%`, background: healthy ? "#16A34A" : "#F97316" }} />
         </div>
-      </div>
+      </div>}
 
       {d && d.gap > 0 && (
         <div className="space-y-3">
@@ -100,9 +107,9 @@ export default function Emergency() {
         </div>
       )}
 
-      <div className="card p-6" data-testid="ef-action">
-        {d && !d.goal_id ? (
-          <div className="flex items-center justify-between gap-4">
+      {d && <div className="card p-6" data-testid="ef-action">
+        {!d.goal_id ? (
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <div className="font-semibold">No emergency fund goal yet</div>
               <div className="text-sm text-[var(--ink-soft)]">Create one and every rupee you add earns NugPoints.</div>
@@ -110,16 +117,16 @@ export default function Emergency() {
             <button data-testid="ef-create-goal" onClick={createGoal} className="pill-btn btn-primary inline-flex items-center gap-2"><Plus size={16} /> Create Emergency Fund goal</button>
           </div>
         ) : (
-          <div className="flex items-center gap-3">
-            <div className="flex-1">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex-1 min-w-[200px]">
               <div className="font-semibold">Top up "{d?.goal_title}"</div>
               <div className="text-sm text-[var(--ink-soft)]">Contributions count toward your fund and earn NugPoints.</div>
             </div>
-            <input data-testid="ef-contrib-input" className="input w-40" type="number" placeholder="₹ amount" value={amt} onChange={(e) => setAmt(e.target.value)} />
+            <input data-testid="ef-contrib-input" className="input w-40" aria-label="Amount to add" type="number" min="1" placeholder={`${sym()} amount`} value={amt} onChange={(e) => setAmt(e.target.value)} />
             <button data-testid="ef-contrib-btn" onClick={contribute} className="pill-btn btn-orange whitespace-nowrap">Add to fund →</button>
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 }

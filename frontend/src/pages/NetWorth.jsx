@@ -1,33 +1,36 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { inr, sym } from "@/lib/currency";
+import { attempt, confirmDelete, useLoad } from "@/lib/useLoad";
+import LoadStatus from "@/components/LoadStatus";
 import { toast } from "sonner";
 import { Plus, Trash2, Landmark, TrendingDown } from "lucide-react";
 
 const KINDS = ["Bank", "Savings", "Cash", "Other"];
 
 export default function NetWorth() {
-  const [d, setD] = useState(null);
+  const page = useLoad("/networth");
+  const d = page.data;
+  const load = page.reload;
   const [form, setForm] = useState({ name: "", kind: "Bank", value: "" });
-
-  const load = async () => setD((await api.get("/networth")).data);
-  useEffect(() => { load(); }, []);
 
   const add = async (e) => {
     e.preventDefault();
-    if (!form.name || !form.value) return;
-    await api.post("/assets", { name: form.name, kind: form.kind, value: parseFloat(form.value) });
+    if (!form.name.trim() || form.value === "") { toast.error("Add a name and a value."); return; }
+    if (!await attempt(() => api.post("/assets", { name: form.name, kind: form.kind, value: parseFloat(form.value) }), "Couldn't add this. Please try again.")) return;
     setForm({ name: "", kind: "Bank", value: "" });
     toast.success("Asset added");
     load();
   };
-  const del = async (id) => { await api.delete(`/assets/${id}`); load(); };
+  const del = async (a) => {
+    if (confirmDelete(`"${a.name}"`) && await attempt(() => api.delete(`/assets/${a.id}`), "Couldn't delete this.")) load();
+  };
   const edit = async (a) => {
-    const v = window.prompt(`Update value for ${a.name}`, a.value);
-    if (v === null || isNaN(parseFloat(v))) return;
-    await api.patch(`/assets/${a.id}`, { value: parseFloat(v) });
-    toast.success("Updated");
-    load();
+    const v = window.prompt(`Current value of ${a.name}`, a.value);
+    if (v === null) return;
+    const n = Number(v.replace(/[₹,\s]/g, ""));
+    if (!v.trim() || !Number.isFinite(n)) { toast.error("Please enter a number, like 42000."); return; }
+    if (await attempt(() => api.patch(`/assets/${a.id}`, { value: n }), "Couldn't update this.")) { toast.success("Updated"); load(); }
   };
 
   const assetsTotal = d?.assets?.total ?? 0;
@@ -42,9 +45,11 @@ export default function NetWorth() {
         <p className="text-[var(--ink-soft)] mt-1">Assets − Liabilities. The one number that tells the whole story.</p>
       </div>
 
-      <div className="card p-8" data-testid="networth-hero">
+      <LoadStatus {...page} />
+
+      {d && <div className="card p-5 md:p-8" data-testid="networth-hero">
         <div className="text-xs uppercase tracking-wider text-[var(--ink-soft)] font-semibold">Your net worth</div>
-        <div className="text-6xl font-extrabold mt-1" style={{ color: net >= 0 ? "#16A34A" : "#F43F5E" }} data-testid="networth-value">{inr(net)}</div>
+        <div className="text-4xl md:text-6xl font-extrabold mt-1 break-words" style={{ color: net >= 0 ? "#16A34A" : "#F43F5E" }} data-testid="networth-value">{inr(net)}</div>
         <div className="mt-5 h-4 rounded-full overflow-hidden flex">
           <div className="h-full" style={{ width: `${assetPct}%`, background: "#16A34A" }} />
           <div className="h-full" style={{ width: `${100 - assetPct}%`, background: "#F43F5E" }} />
@@ -53,17 +58,17 @@ export default function NetWorth() {
           <span>Assets <b style={{ color: "#16A34A" }}>{inr(assetsTotal)}</b></span>
           <span>Liabilities <b style={{ color: "#F43F5E" }}>{inr(liabTotal)}</b></span>
         </div>
-      </div>
+      </div>}
 
       <div className="grid lg:grid-cols-2 gap-5">
         <div className="space-y-4">
           <div className="flex items-center gap-2"><Landmark size={18} color="#16A34A" /><h2 className="text-lg font-bold">Assets</h2></div>
 
           <form onSubmit={add} className="card p-4 grid grid-cols-12 gap-2" data-testid="asset-form">
-            <input data-testid="asset-name" className="input col-span-5" placeholder="e.g. SBI Savings" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-            <select data-testid="asset-kind" className="input col-span-3" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })}>{KINDS.map((k) => <option key={k}>{k}</option>)}</select>
-            <input data-testid="asset-value" className="input col-span-3" type="number" placeholder="₹" value={form.value} onChange={(e) => setForm({ ...form, value: e.target.value })} />
-            <button data-testid="asset-submit" className="pill-btn btn-primary col-span-1 flex items-center justify-center"><Plus size={16} /></button>
+            <input data-testid="asset-name" aria-label="Asset name" maxLength={200} className="input col-span-12 sm:col-span-5" placeholder="e.g. SBI Savings" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            <select data-testid="asset-kind" aria-label="Type of asset" className="input col-span-5 sm:col-span-3" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })}>{KINDS.map((k) => <option key={k}>{k}</option>)}</select>
+            <input data-testid="asset-value" aria-label="Value" className="input col-span-5 sm:col-span-3" type="number" min="0" step="0.01" placeholder={sym()} value={form.value} onChange={(e) => setForm({ ...form, value: e.target.value })} />
+            <button data-testid="asset-submit" aria-label="Add asset" className="pill-btn btn-primary !px-2 col-span-2 sm:col-span-1 flex items-center justify-center"><Plus size={16} /></button>
           </form>
 
           <div className="card p-0 overflow-hidden" data-testid="assets-list">
@@ -76,7 +81,7 @@ export default function NetWorth() {
                 <div className="flex items-center gap-2">
                   <div className="font-bold">{inr(a.value)}</div>
                   <button data-testid={`asset-edit-${a.id}`} onClick={() => edit(a)} className="pill-btn btn-ghost text-xs px-3 py-1">Update</button>
-                  <button data-testid={`asset-del-${a.id}`} onClick={() => del(a.id)} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={15} color="#F43F5E" /></button>
+                  <button data-testid={`asset-del-${a.id}`} onClick={() => del(a)} aria-label={`Delete ${a.name}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={15} color="#F43F5E" /></button>
                 </div>
               </div>
             ))}
@@ -89,7 +94,7 @@ export default function NetWorth() {
                 <div className="font-bold" style={{ color: "#16A34A" }}>{inr(a.value)}</div>
               </div>
             ))}
-            {(d?.assets?.manual ?? []).length === 0 && (d?.assets?.auto ?? []).length === 0 && (
+            {d && (d.assets?.manual ?? []).length === 0 && (d?.assets?.auto ?? []).length === 0 && (
               <div className="p-6 text-[var(--ink-soft)]">No assets yet. Add your bank balance above.</div>
             )}
           </div>
@@ -108,7 +113,7 @@ export default function NetWorth() {
                 <div className="font-bold" style={{ color: "#F43F5E" }}>−{inr(l.value)}</div>
               </div>
             ))}
-            {(d?.liabilities?.items ?? []).length === 0 && <div className="p-6 text-[var(--ink-soft)]">No liabilities. Beautiful.</div>}
+            {d && (d.liabilities?.items ?? []).length === 0 && <div className="p-6 text-[var(--ink-soft)]">No liabilities. Beautiful.</div>}
           </div>
         </div>
       </div>

@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { cloneElement, isValidElement, useState } from "react";
 import { NavLink, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { LOGO_URL } from "@/lib/api";
+import { amountsHidden, setAmountsHidden } from "@/lib/currency";
 import BudgetAlertsBell from "@/components/BudgetAlertsBell";
 import StreakCheckin from "@/components/StreakCheckin";
 import SebiDisclaimer from "@/components/SebiDisclaimer";
-import { LayoutDashboard, Receipt, PiggyBank, Target, MessageCircle, TrendingDown, GraduationCap, Calculator, LineChart, Gift, LogOut, Repeat, TrendingUp, Sparkles, Landmark, ShieldCheck, CalendarRange, Settings, MoreHorizontal, X } from "lucide-react";
+import { LayoutDashboard, Receipt, PiggyBank, Target, MessageCircle, TrendingDown, GraduationCap, Calculator, LineChart, Gift, LogOut, Repeat, TrendingUp, Sparkles, Landmark, ShieldCheck, CalendarRange, Settings, MoreHorizontal, X, Eye, EyeOff } from "lucide-react";
 
 const sections = [
   { label: "Overview", items: [
@@ -48,16 +49,26 @@ export default function AppShell({ children }) {
   const { user, logout } = useAuth();
   const nav = useNavigate();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [hidden, setHidden] = useState(amountsHidden);
+  const toggleHidden = () => { setAmountsHidden(!hidden); setHidden(!hidden); };
+  const hideButton = (
+    <button type="button" onClick={toggleHidden} aria-pressed={hidden} aria-label="Hide amounts" title={hidden ? "Show amounts" : "Hide amounts"} className="p-2 rounded-full hover:bg-slate-100" data-testid="hide-amounts">
+      {hidden ? <EyeOff size={20} /> : <Eye size={20} />}
+    </button>
+  );
+  // A fresh copy of the page element makes React redraw it, so its amounts hide or show at once
+  // without the page losing what the user was typing.
+  const page = isValidElement(children) ? cloneElement(children) : children;
   const doLogout = async () => { await logout(); nav("/"); };
 
   return (
     <div className="min-h-screen flex">
       {/* Desktop sidebar */}
       <aside className="hidden md:flex w-64 shrink-0 border-r border-[var(--border)] bg-[var(--surface)] sticky top-0 h-screen p-5 flex-col">
-        <a href="/app" className="flex items-center gap-2 mb-5" data-testid="sidebar-logo">
+        <Link to="/app" className="flex items-center gap-2 mb-5" data-testid="sidebar-logo">
           <img src={LOGO_URL} alt="NugVio" className="h-10 w-auto" />
-        </a>
-        <nav className="flex-1 overflow-y-auto pr-1 -mr-1">
+        </Link>
+        <nav aria-label="Main" className="flex-1 overflow-y-auto pr-1 -mr-1">
           {sections.map((sec) => (
             <div key={sec.label} className="mb-3">
               <div className="text-[10px] uppercase tracking-[0.15em] text-[var(--ink-soft)] font-bold px-3 mb-1">{sec.label}</div>
@@ -91,6 +102,7 @@ export default function AppShell({ children }) {
           <Link to="/app"><img src={LOGO_URL} alt="NugVio" className="h-8 w-auto" /></Link>
           <div className="flex items-center gap-2">
             <StreakCheckin />
+            {hideButton}
             <BudgetAlertsBell />
           </div>
         </header>
@@ -98,15 +110,16 @@ export default function AppShell({ children }) {
         <main className="flex-1 p-4 pb-28 md:p-8 md:pb-8 max-w-[1400px] w-full">
           <div className="hidden md:flex justify-end items-center gap-3 mb-2">
             <StreakCheckin />
+            {hideButton}
             <BudgetAlertsBell />
           </div>
-          {children}
+          {page}
           <SebiDisclaimer className="mt-10 pt-4 border-t border-[var(--border)]" />
         </main>
       </div>
 
       {/* Mobile bottom navigation */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--surface)] border-t border-[var(--border)] flex" data-testid="bottom-nav" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
+      <nav aria-label="Main" className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--surface)] border-t border-[var(--border)] flex" data-testid="bottom-nav" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
         {bottomNav.map((it) => (
           <NavLink key={it.to} to={it.to} end={it.end} data-testid={it.tid} onClick={() => setMoreOpen(false)}
             className={({ isActive }) => `flex-1 flex flex-col items-center gap-0.5 py-2 text-[10px] font-semibold ${isActive ? "text-[var(--blue)]" : "text-[var(--ink-soft)]"}`}>
@@ -114,7 +127,7 @@ export default function AppShell({ children }) {
             {it.label}
           </NavLink>
         ))}
-        <button data-testid="bottomnav-more" onClick={() => setMoreOpen(o => !o)}
+        <button aria-expanded={moreOpen} data-testid="bottomnav-more" onClick={() => setMoreOpen(o => !o)}
           className={`flex-1 flex flex-col items-center gap-0.5 py-2 text-[10px] font-semibold ${moreOpen ? "text-[var(--blue)]" : "text-[var(--ink-soft)]"}`}>
           <MoreHorizontal size={20} strokeWidth={1.8} />
           More
@@ -128,7 +141,7 @@ export default function AppShell({ children }) {
           <div className="absolute bottom-14 left-0 right-0 bg-[var(--surface)] rounded-t-3xl border-t border-[var(--border)] p-5 max-h-[70vh] overflow-y-auto" data-testid="more-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between mb-3">
               <div className="font-bold">All sections</div>
-              <button onClick={() => setMoreOpen(false)} className="p-2 rounded-full hover:bg-slate-100" data-testid="more-sheet-close"><X size={18} /></button>
+              <button onClick={() => setMoreOpen(false)} className="p-2 rounded-full hover:bg-slate-100" aria-label="Close menu" data-testid="more-sheet-close"><X size={18} /></button>
             </div>
             <div className="grid grid-cols-3 gap-2">
               {moreItems.map((it) => (

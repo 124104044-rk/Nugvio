@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, apiErrorMessage } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { inr, moneyText, sym } from "@/lib/currency";
+import { EXPENSE_CATEGORIES as CATEGORIES } from "@/lib/categories";
+import { confirmDelete } from "@/lib/useLoad";
 import { toast } from "sonner";
 import { Plus, Trash2, AlertTriangle } from "lucide-react";
-
-const CATEGORIES = ["Food","Travel","Shopping","Bills","Healthcare","Entertainment","Rent","Investments","Other"];
 
 export default function Budgets() {
   const [rows, setRows] = useState([]);
@@ -40,7 +40,8 @@ export default function Budgets() {
   };
 
   const del = async (c) => {
-    try { await api.delete(`/budgets/${c}`); load(); }
+    if (!confirmDelete(`the ${c} budget`)) return;
+    try { await api.delete(`/budgets/${encodeURIComponent(c)}`); load(); }
     catch (e) { toast.error(apiErrorMessage(e, "Couldn't delete the budget. Please try again.")); }
   };
 
@@ -66,7 +67,7 @@ export default function Budgets() {
                   <div className="font-semibold text-sm">{a.category}</div>
                   <div className="text-xs font-bold" style={{color: a.level==='exceeded'?'var(--coral)':'var(--orange)'}}>{Math.round(a.pct)}%</div>
                 </div>
-                <div className="text-xs text-[var(--ink-soft)] mt-1">{a.message}</div>
+                <div className="text-xs text-[var(--ink-soft)] mt-1">{moneyText(a.message)}</div>
               </div>
             ))}
           </div>
@@ -74,10 +75,10 @@ export default function Budgets() {
       )}
 
       <form onSubmit={add} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="budget-form">
-        <select data-testid="budget-category" className="input md:col-span-5" value={cat} onChange={e=>setCat(e.target.value)}>
+        <select aria-label="Category" data-testid="budget-category" className="input md:col-span-5" value={cat} onChange={e=>setCat(e.target.value)}>
           {CATEGORIES.map(c=><option key={c}>{c}</option>)}
         </select>
-        <input data-testid="budget-limit" className="input md:col-span-5" type="number" step="0.01" placeholder="Monthly limit ₹" value={limit} onChange={e=>setLimit(e.target.value)} />
+        <input data-testid="budget-limit" className="input md:col-span-5" aria-label="Monthly limit" type="number" min="1" step="0.01" placeholder={`Monthly limit ${sym()}`} value={limit} onChange={e=>setLimit(e.target.value)} />
         <button data-testid="budget-submit" className="pill-btn btn-primary md:col-span-2 flex items-center justify-center gap-2"><Plus size={16}/> Save</button>
       </form>
 
@@ -91,7 +92,7 @@ export default function Budgets() {
                   <div className="font-semibold text-lg">{b.category}</div>
                   <div className="text-xs text-[var(--ink-soft)]">{inr(b.spent)} of {inr(b.monthly_limit)}</div>
                 </div>
-                <button onClick={()=>del(b.category)} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
+                <button onClick={()=>del(b.category)} aria-label={`Delete ${b.category} budget`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
               </div>
               <div className="h-2 mt-3 rounded-full bg-slate-100">
                 <div className="h-2 rounded-full" style={{width:`${pct}%`, background: barColor(pct)}}/>

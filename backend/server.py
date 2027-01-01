@@ -29,7 +29,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from pydantic import AfterValidator, BaseModel, Field, EmailStr, ConfigDict, field_validator
 
-from finance import (IST, categorize as rule_categorize, check_date, forecast_cashflow, local_day, next_due,
+from finance import (IST, rupees, categorize as rule_categorize, check_date, forecast_cashflow, local_day, next_due,
                      simulate_debts as _simulate_debts, sip_instalments, tax_new_regime, tax_old_regime, TAX_YEAR_LABEL)
 from txn_import import MAX_MESSAGES, MAX_TEXT, parse_messages
 from security import (LOGIN_PASSWORD_MAX, PASSWORD_MIN, LoginLimiter, SecurityHeadersMiddleware,
@@ -547,7 +547,8 @@ async def google_session(body: GoogleSessionIn, response: Response):
 
 @api.get("/auth/me")
 async def me(user: dict = Depends(get_current_user)):
-    return user
+    has_password = await db.users.find_one({"id": user["id"], "password_hash": {"$exists": True}}, {"_id": 1})
+    return {**user, "has_password": has_password is not None}   # False: signs in with Google only
 
 @api.patch("/me")
 async def update_me(body: MeUpdate, user: dict = Depends(get_current_user)):
@@ -850,7 +851,7 @@ async def contribute(gid: str, body: GoalContribute, user: dict = Depends(get_cu
         await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": pts}})
         await db.nug_events.insert_one({
             "id": new_id(), "user_id": user["id"], "kind": "goal_contribution",
-            "points": pts, "note": f"Contributed ₹{body.amount} to {g['title']}", "at": now_iso()
+            "points": pts, "note": f"Contributed {rupees(body.amount)} to {g['title']}", "at": now_iso()
         })
     await db.contributions.insert_one({
         "id": new_id(), "user_id": user["id"], "goal_id": gid,
@@ -915,7 +916,7 @@ async def pay_debt(did: str, body: DebtPayIn, user: dict = Depends(get_current_u
         await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": pts}})
         await db.nug_events.insert_one({
             "id": new_id(), "user_id": user["id"], "kind": "debt_payment",
-            "points": pts, "note": f"Paid ₹{int(pay)} extra on {d['name']}", "at": now_iso()})
+            "points": pts, "note": f"Paid {rupees(pay)} extra on {d['name']}", "at": now_iso()})
     await db.debt_payments.insert_one({
         "id": new_id(), "user_id": user["id"], "debt_id": did, "debt_name": d["name"],
         "amount": pay, "interest_saved": interest_saved, "months_saved": months_saved, "at": now_iso()})
@@ -1061,7 +1062,7 @@ async def nudges(user: dict = Depends(get_current_user)):
                 "id": f"budget-{b['category']}",
                 "tone": "warning" if pct < 100 else "danger",
                 "title": f"{b['category']} budget almost gone",
-                "message": f"You've spent ₹{int(spent)} of ₹{int(b['monthly_limit'])} ({int(pct)}%). Cool it for the rest of the month.",
+                "message": f"You've spent {rupees(spent)} of {rupees(b['monthly_limit'])} ({int(pct)}%). Cool it for the rest of the month.",
             })
     # goal delays
     for g in goals:
@@ -1077,7 +1078,7 @@ async def nudges(user: dict = Depends(get_current_user)):
                 "id": f"goal-{g['id']}",
                 "tone": "warning",
                 "title": f"Goal '{g['title']}' is at risk",
-                "message": f"Save ₹{int(needed_per_month)}/month to hit it in time.",
+                "message": f"Save {rupees(needed_per_month)}/month to hit it in time.",
             })
     # high APR debt
     high_apr = [d for d in debts if d["apr"] >= 20]
@@ -1096,7 +1097,7 @@ async def nudges(user: dict = Depends(get_current_user)):
             "id": "pos-savings",
             "tone": "positive",
             "title": "Discipline is compounding",
-            "message": f"You've saved ₹{int(total_saved)} toward your goals. Keep the streak alive.",
+            "message": f"You've saved {rupees(total_saved)} toward your goals. Keep the streak alive.",
         })
     if not out:
         out.append({
@@ -1120,10 +1121,10 @@ async def budget_alerts(user: dict = Depends(get_current_user)):
         pct = (spent / b["monthly_limit"]) * 100 if b["monthly_limit"] else 0
         if pct >= 100:
             level = "exceeded"
-            msg = f"You've blown past ₹{int(b['monthly_limit'])} — currently at ₹{int(spent)} ({int(pct)}%)."
+            msg = f"You've blown past {rupees(b['monthly_limit'])} — currently at {rupees(spent)} ({int(pct)}%)."
         elif pct >= 80:
             level = "warning"
-            msg = f"{int(pct)}% of your ₹{int(b['monthly_limit'])} {b['category']} budget is gone. Ease up."
+            msg = f"{int(pct)}% of your {rupees(b['monthly_limit'])} {b['category']} budget is gone. Ease up."
         elif pct >= 60:
             level = "info"
             msg = f"You're at {int(pct)}% of your {b['category']} budget."
@@ -2534,6 +2535,19 @@ async def smart_alerts(user: dict = Depends(get_current_user)):
     for w in cf.get("warnings", [])[:1]:
         alerts.append({"id": "risk-balance", "level": "risk", "title": "Balance risk ahead",
                        "message": w["message"] + ".", "route": "/app/cashflow"})
+    check = cf["month_check"]
+    if check["status"] == "short":
+        alerts.append({"id": "risk-month", "level": "risk", "title": "This month may come up short",
+                       "message": f"Bills and everyday spending look about {rupees(-check['left_over'])} more than your expected income over the next 30 days.",
+                       "route": "/app/cashflow"})
+    soon = (today_ist() + timedelta(days=3)).isoformat()
+    bills = [e for e in cf["upcoming"] if e["type"] == "expense" and e["due"] <= soon]
+    if bills:
+        names = ", ".join(f"{e['name']} ({rupees(e['amount'])})" for e in bills[:3])
+        more = f" and {len(bills) - 3} more" if len(bills) > 3 else ""
+        alerts.append({"id": "upcoming-bills", "level": "spending",
+                       "title": f"{len(bills)} payment{'' if len(bills) == 1 else 's'} due in the next 3 days",
+                       "message": f"{names}{more}.", "route": "/app/recurring"})
     ba = await budget_alerts(user=user)
     for a in ba["alerts"]:
         if a["level"] == "exceeded":
@@ -2547,13 +2561,13 @@ async def smart_alerts(user: dict = Depends(get_current_user)):
         pace = _goal_pace(g)
         if pace["status"] == "ahead" and pace["variance"] > 0.02 * g["target_amount"]:
             alerts.append({"id": f"goal-win-{g['id']}", "level": "goal", "title": f"'{g['title']}' is ahead of schedule",
-                           "message": f"You've saved ₹{int(pace['variance'])} more than required so far. Keep it up.", "route": "/app/goals"})
+                           "message": f"You've saved {rupees(pace['variance'])} more than required so far. Keep it up.", "route": "/app/goals"})
     week_ago = now_utc() - timedelta(days=7)
     contribs = await db.contributions.find({"user_id": user["id"]}, {"_id": 0}).to_list(500)
     saved_week = sum(c["amount"] for c in contribs if _parse_dt(c["at"]) >= week_ago)
     if saved_week > 0:
         alerts.append({"id": "goal-week-save", "level": "goal", "title": "Great saving week",
-                       "message": f"You put ₹{int(saved_week)} toward your goals in the last 7 days.", "route": "/app/recap"})
+                       "message": f"You put {rupees(saved_week)} toward your goals in the last 7 days.", "route": "/app/recap"})
     prefs = user.get("notif_prefs") or {}
     allow = {"risk": prefs.get("risk_alerts", True), "spending": prefs.get("spending_alerts", True), "goal": prefs.get("goal_alerts", True)}
     alerts = [a for a in alerts if allow.get(a["level"], True)]
@@ -2585,7 +2599,7 @@ async def action_center(user: dict = Depends(get_current_user)):
             pct = round((amt - p) / p * 100)
             insights.append({"id": f"spike-{cat}", "severity": "medium",
                              "title": f"Your {cat} spending is {pct}% higher this month",
-                             "message": f"₹{int(amt)} so far vs ₹{int(p)} last month. Worth a quick look at where it went.",
+                             "message": f"{rupees(amt)} so far vs {rupees(p)} last month. Worth a quick look at where it went.",
                              "action_label": "Review expenses", "route": "/app/expenses"})
 
     over, near = [], []
@@ -2600,7 +2614,7 @@ async def action_center(user: dict = Depends(get_current_user)):
         total_over = sum(o[1] for o in over)
         cats = ", ".join(o[0] for o in over[:3])
         insights.append({"id": "save-potential", "severity": "high",
-                         "title": f"You can save ₹{int(total_over)} this month",
+                         "title": f"You can save {rupees(total_over)} this month",
                          "message": f"You're over budget on {cats}. Pausing non-essentials there gets you back on track.",
                          "action_label": "Fix budgets", "route": "/app/budgets"})
     for cat, pct in near:
@@ -2614,7 +2628,7 @@ async def action_center(user: dict = Depends(get_current_user)):
         sev = "high" if ef["current"] < ef["recommended"] * 0.5 else "medium"
         insights.append({"id": "emergency-gap", "severity": sev,
                          "title": "Your emergency fund is below your target",
-                         "message": f"You have ₹{int(ef['current'])} of the recommended ₹{int(ef['recommended'])} ({ef['coverage_pct']}%). Gap: ₹{int(ef['gap'])}.",
+                         "message": f"You have {rupees(ef['current'])} of the recommended {rupees(ef['recommended'])} ({ef['coverage_pct']}%). Gap: {rupees(ef['gap'])}.",
                          "action_label": "Plan my fund", "route": "/app/emergency"})
 
     for g in goals:
@@ -2622,12 +2636,12 @@ async def action_center(user: dict = Depends(get_current_user)):
         if pace["status"] == "behind" and pace["months_off"] <= -1:
             insights.append({"id": f"goal-behind-{g['id']}", "severity": "high",
                              "title": f"On track to miss '{g['title']}' by {abs(int(round(pace['months_off'])))} months",
-                             "message": f"Save ₹{int(pace['required_monthly'])}/month from now to still hit the deadline.",
+                             "message": f"Save {rupees(pace['required_monthly'])}/month from now to still hit the deadline.",
                              "action_label": "Open goal", "route": "/app/goals"})
         elif pace["status"] == "ahead" and pace["variance"] > 0.02 * g["target_amount"]:
             insights.append({"id": f"goal-ahead-{g['id']}", "severity": "win",
                              "title": f"'{g['title']}' is ahead of schedule",
-                             "message": f"₹{int(pace['variance'])} ahead of pace. Discipline pays.",
+                             "message": f"{rupees(pace['variance'])} ahead of pace. Discipline pays.",
                              "action_label": "View goals", "route": "/app/goals"})
 
     high_apr = [d for d in debts if d.get("apr", 0) >= 20]
@@ -2635,8 +2649,8 @@ async def action_center(user: dict = Depends(get_current_user)):
         d = max(high_apr, key=lambda x: x["apr"])
         monthly_interest = d["balance"] * d["apr"] / 100 / 12
         insights.append({"id": f"debt-{d['id']}", "severity": "high",
-                         "title": f"'{d['name']}' is costing you ₹{int(monthly_interest)}/month in interest",
-                         "message": f"{d['apr']}% APR on ₹{int(d['balance'])}. Every extra rupee here beats any investment.",
+                         "title": f"'{d['name']}' is costing you {rupees(monthly_interest)}/month in interest",
+                         "message": f"{d['apr']}% APR on {rupees(d['balance'])}. Every extra rupee here beats any investment.",
                          "action_label": "Kill this debt", "route": "/app/debts"})
 
     if not any(s.get("active", True) for s in sips):
@@ -2812,8 +2826,8 @@ async def allocate_money(user: dict = Depends(get_current_user),
             after = _simulate_debts([{**x, "balance": max(0, x["balance"] - a) if x["id"] == d["id"] else x["balance"]} for x in debts])
             items.append({
                 "key": k, "label": f"Pay down {d['name']}", "amount": a, "pct": pct,
-                "reasoning": f"At {d['apr']}% APR this debt costs you ~₹{int(d['balance'] * d['apr'] / 1200)}/month in interest — clearing it is the highest guaranteed return you can get.",
-                "impact": (f"Saves ~₹{int(max(0, before['total_interest'] - after['total_interest']))} in future interest and {max(0, before['months'] - after['months'])} month(s) of repayment."
+                "reasoning": f"At {d['apr']}% APR this debt costs you ~{rupees(d['balance'] * d['apr'] / 1200)}/month in interest — clearing it is the highest guaranteed return you can get.",
+                "impact": (f"Saves ~{rupees(max(0, before['total_interest'] - after['total_interest']))} in future interest and {max(0, before['months'] - after['months'])} month(s) of repayment."
                            if before["payable"] and after["payable"] else
                            "Your current minimum payments don't clear your debts, so paying extra is the way out."),
                 "route": "/app/debts", "action_label": "Pay it now",
@@ -2822,14 +2836,14 @@ async def allocate_money(user: dict = Depends(get_current_user),
             new_cov = round(min(100, (ef["current"] + a) / ef["recommended"] * 100), 1) if ef["recommended"] else 100
             items.append({
                 "key": k, "label": "Emergency fund", "amount": a, "pct": pct,
-                "reasoning": f"Your safety net covers {ef['coverage_pct']}% of the recommended ₹{int(ef['recommended'])} — a gap of ₹{int(ef['gap'])} leaves you exposed to surprises.",
+                "reasoning": f"Your safety net covers {ef['coverage_pct']}% of the recommended {rupees(ef['recommended'])} — a gap of {rupees(ef['gap'])} leaves you exposed to surprises.",
                 "impact": f"Coverage grows {ef['coverage_pct']}% → {new_cov}%.",
                 "route": "/app/emergency", "action_label": "Top up fund",
             })
         elif k == "goals":
             g, pace = meta["goals"]
             months_cov = round(a / pace["required_monthly"], 1) if pace["required_monthly"] else 0
-            why = f"'{g['title']}' is behind schedule and needs ₹{int(pace['required_monthly'])}/month to hit its deadline." if pace["status"] == "behind" else f"'{g['title']}' needs ₹{int(pace['required_monthly'])}/month to stay on track."
+            why = f"'{g['title']}' is behind schedule and needs {rupees(pace['required_monthly'])}/month to hit its deadline." if pace["status"] == "behind" else f"'{g['title']}' needs {rupees(pace['required_monthly'])}/month to stay on track."
             items.append({
                 "key": k, "label": f"Goal: {g['title']}", "amount": a, "pct": pct,
                 "reasoning": why,
@@ -2841,7 +2855,7 @@ async def allocate_money(user: dict = Depends(get_current_user),
             items.append({
                 "key": k, "label": "Invest (SIP / index funds)", "amount": a, "pct": pct,
                 "reasoning": "Money invested early compounds — long-term index investing historically beats idle cash.",
-                "impact": f"Illustration only: at an assumed 12% a year this would be ~₹{int(fv)} in 10 years. Actual returns vary and can be negative.",
+                "impact": f"Illustration only: at an assumed 12% a year this would be ~{rupees(fv)} in 10 years. Actual returns vary and can be negative.",
                 "route": "/app/investments", "action_label": "Set up SIP",
             })
         else:

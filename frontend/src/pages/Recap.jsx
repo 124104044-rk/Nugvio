@@ -1,13 +1,14 @@
-import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { useLoad } from "@/lib/useLoad";
+import { showDate } from "@/lib/dates";
+import LoadStatus from "@/components/LoadStatus";
 import { inr } from "@/lib/currency";
 import { toast } from "sonner";
 import { Copy, Flame, PiggyBank, Receipt, Target, HeartPulse, Wallet } from "lucide-react";
 
 
 export default function Recap() {
-  const [d, setD] = useState(null);
-  useEffect(() => { (async () => setD((await api.get("/recap/weekly")).data))(); }, []);
+  const page = useLoad("/recap/weekly");
+  const d = page.data;
 
   const share = async () => {
     const t = [
@@ -44,15 +45,16 @@ export default function Recap() {
 
   return (
     <div className="space-y-6 max-w-2xl">
-      <div className="flex items-end justify-between">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="font-hand text-2xl" style={{ color: "var(--coral)" }}>every sunday vibe —</div>
           <h1 className="text-4xl font-bold">Your Week in Money</h1>
-          {d && <p className="text-[var(--ink-soft)] mt-1">{d.period.from} → {d.period.to}</p>}
+          {d && <p className="text-[var(--ink-soft)] mt-1">{showDate(d.period.from)} to {showDate(d.period.to)}</p>}
         </div>
-        <button data-testid="recap-share" onClick={share} className="pill-btn btn-primary inline-flex items-center gap-2"><Copy size={15} /> Copy recap</button>
+        <button data-testid="recap-share" onClick={share} disabled={!d} className="pill-btn btn-primary inline-flex items-center gap-2"><Copy size={15} /> Copy recap</button>
       </div>
 
+      <LoadStatus {...page} />
       {d && (
         <div className="card p-0 overflow-hidden" data-testid="recap-card">
           <Row icon={PiggyBank} color="#16A34A" label="Saved toward goals" value={inr(d.saved)} tid="recap-saved" />

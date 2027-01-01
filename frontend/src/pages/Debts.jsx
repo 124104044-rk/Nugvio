@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, apiErrorMessage } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { inr, sym } from "@/lib/currency";
+import { confirmDelete } from "@/lib/useLoad";
 import { toast } from "sonner";
 import { Plus, Trash2, Zap, PartyPopper } from "lucide-react";
 import { LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip } from "recharts";
@@ -37,7 +38,7 @@ export default function Debts() {
 
   const add = async (e) => {
     e.preventDefault();
-    if (!name || !bal || !apr || !minp) return;
+    if (!name || !bal || apr === "" || minp === "") { toast.error("Fill in all four boxes. Use 0 if there is no interest."); return; }
     try {
       await api.post("/debts", { name, balance: parseFloat(bal), apr: parseFloat(apr), min_payment: parseFloat(minp) });
       setName(""); setBal(""); setApr(""); setMinp("");
@@ -47,8 +48,9 @@ export default function Debts() {
       toast.error(apiErrorMessage(err, "Couldn't add the debt. Please try again."));
     }
   };
-  const del = async (id) => {
-    try { await api.delete(`/debts/${id}`); loadRows(); }
+  const del = async (d) => {
+    if (!confirmDelete(`"${d.name}"`)) return;
+    try { await api.delete(`/debts/${d.id}`); loadRows(); }
     catch (e) { toast.error(apiErrorMessage(e, "Couldn't delete the debt. Please try again.")); }
   };
 
@@ -62,12 +64,12 @@ export default function Debts() {
       if (data.paid_off) {
         toast.success(`🎉 '${d.name}' is fully paid off! +${data.earned_points} NugPoints`);
       } else {
-        toast.success(`${inr(data.paid)} paid on ${d.name} — ${data.months_saved} mo & ${inr(data.interest_saved)} interest saved · +${data.earned_points} NugPoints`);
+        toast.success(`${inr(data.paid)} recorded on ${d.name}${data.earned_points ? ` · +${data.earned_points} NugPoints` : ""}`);
       }
       await loadRows();
       loadStrategy();
     } catch (e) {
-      toast.error(e?.response?.data?.detail || "Payment failed");
+      toast.error(apiErrorMessage(e, "Couldn't record the payment. Please try again."));
     }
   };
 
@@ -79,10 +81,10 @@ export default function Debts() {
       </div>
 
       <form onSubmit={add} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="debt-form">
-        <input data-testid="debt-name" className="input md:col-span-4" placeholder="e.g. HDFC Credit Card" value={name} onChange={e=>setName(e.target.value)} />
-        <input data-testid="debt-balance" className="input md:col-span-2" type="number" placeholder="Balance ₹" value={bal} onChange={e=>setBal(e.target.value)} />
-        <input data-testid="debt-apr" className="input md:col-span-2" type="number" step="0.1" placeholder="APR %" value={apr} onChange={e=>setApr(e.target.value)} />
-        <input data-testid="debt-min" className="input md:col-span-2" type="number" placeholder="Min pay ₹" value={minp} onChange={e=>setMinp(e.target.value)} />
+        <input data-testid="debt-name" className="input md:col-span-4" aria-label="Debt name" maxLength={200} placeholder="e.g. HDFC Credit Card" value={name} onChange={e=>setName(e.target.value)} />
+        <input data-testid="debt-balance" className="input md:col-span-2" aria-label="Balance" type="number" min="1" step="0.01" placeholder={`Balance ${sym()}`} value={bal} onChange={e=>setBal(e.target.value)} />
+        <input data-testid="debt-apr" className="input md:col-span-2" aria-label="Interest rate per year" type="number" min="0" step="0.01" placeholder="APR %" value={apr} onChange={e=>setApr(e.target.value)} />
+        <input data-testid="debt-min" className="input md:col-span-2" aria-label="Minimum monthly payment" type="number" min="0" step="0.01" placeholder={`Min pay ${sym()}`} value={minp} onChange={e=>setMinp(e.target.value)} />
         <button data-testid="debt-submit" className="pill-btn btn-primary md:col-span-2 flex items-center justify-center gap-2"><Plus size={16}/> Add</button>
       </form>
 
@@ -97,7 +99,7 @@ export default function Debts() {
                   : <>{inr(impact.paid)} paid on '{impact.debt_name}'</>}
               </div>
               <div className="text-sm text-[var(--ink-soft)]">
-                You just saved <b style={{color:'#16A34A'}}>{impact.months_saved} month{impact.months_saved===1?'':'s'}</b> and <b style={{color:'#16A34A'}}>{inr(impact.interest_saved)}</b> in future interest{impact.earned_points > 0 && <> · earned <b>+{impact.earned_points} NugPoints</b></>}.
+                {impact.interest_saved > 0 || impact.months_saved > 0 ? <>You just saved <b style={{color:'#16A34A'}}>{impact.months_saved} month{impact.months_saved===1?'':'s'}</b> and <b style={{color:'#16A34A'}}>{inr(impact.interest_saved)}</b> in future interest.</> : <>Your balance is now {inr(impact.new_balance)}.</>}{impact.earned_points > 0 && <> Earned <b>+{impact.earned_points} NugPoints</b>.</>}
               </div>
             </div>
             <button onClick={()=>setImpact(null)} className="text-xs font-semibold text-[var(--ink-soft)] hover:underline" data-testid="pay-impact-dismiss">Dismiss</button>
@@ -107,7 +109,8 @@ export default function Debts() {
 
       <div className="grid md:grid-cols-2 gap-5">
         <div className="card p-6" data-testid="debt-list">
-          <div className="text-lg font-semibold mb-3">Your debts</div>
+          <div className="text-lg font-semibold">Your debts</div>
+          <p className="text-xs text-[var(--ink-soft)] mb-3">Pay through your bank first, then record it here. NugVio doesn't move money.</p>
           {rows.map(d => (
             <div key={d.id} className="py-3 border-b border-[var(--border)]">
               <div className="flex items-center justify-between">
@@ -115,7 +118,7 @@ export default function Debts() {
                   <div className="font-semibold">{d.name} {d.balance <= 0 && <span className="text-xs font-bold px-2 py-0.5 rounded-full" style={{background:'#DCFCE7', color:'#166534'}}>Paid off</span>}</div>
                   <div className="text-xs text-[var(--ink-soft)]">{inr(d.balance)} · {d.apr}% APR · min {inr(d.min_payment)}</div>
                 </div>
-                <button onClick={()=>del(d.id)} data-testid={`debt-del-${d.id}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
+                <button onClick={()=>del(d)} aria-label={`Delete ${d.name}`} data-testid={`debt-del-${d.id}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
               </div>
               {d.balance > 0 && (
                 <div className="mt-2 flex items-center gap-1.5 flex-wrap" data-testid={`debt-quickpay-${d.id}`}>
@@ -123,9 +126,9 @@ export default function Debts() {
                   {[500, 1000, 2000].map(a => (
                     <button key={a} data-testid={`debt-quick-${a}-${d.id}`} onClick={()=>quickPay(d, a)} className="pill-btn btn-ghost text-xs px-3 py-1">+{inr(a)}</button>
                   ))}
-                  <input data-testid={`debt-pay-input-${d.id}`} className="input text-xs w-24 py-1" type="number" placeholder="₹ custom"
+                  <input data-testid={`debt-pay-input-${d.id}`} className="input text-xs w-24 py-1" aria-label={`Payment on ${d.name}`} type="number" min="1" placeholder={`${sym()} custom`}
                     value={payAmt[d.id] || ""} onChange={e=>setPayAmt({...payAmt, [d.id]: e.target.value})}/>
-                  <button data-testid={`debt-pay-btn-${d.id}`} onClick={()=>quickPay(d, payAmt[d.id])} className="pill-btn btn-orange text-xs px-3 py-1">Pay</button>
+                  <button data-testid={`debt-pay-btn-${d.id}`} onClick={()=>quickPay(d, payAmt[d.id])} className="pill-btn btn-orange text-xs px-3 py-1">Record</button>
                 </div>
               )}
             </div>
@@ -137,18 +140,24 @@ export default function Debts() {
           <div className="flex items-center justify-between mb-3">
             <div className="text-lg font-semibold">Payoff plan</div>
             <div className="flex gap-2">
-              <button data-testid="method-avalanche" onClick={()=>setMethod('avalanche')} className={`pill-btn text-sm ${method==='avalanche'?'btn-primary':'btn-ghost'}`}>Avalanche</button>
-              <button data-testid="method-snowball" onClick={()=>setMethod('snowball')} className={`pill-btn text-sm ${method==='snowball'?'btn-primary':'btn-ghost'}`}>Snowball</button>
+              <button data-testid="method-avalanche" aria-pressed={method==='avalanche'} onClick={()=>setMethod('avalanche')} className={`pill-btn text-sm ${method==='avalanche'?'btn-primary':'btn-ghost'}`}>Avalanche</button>
+              <button data-testid="method-snowball" aria-pressed={method==='snowball'} onClick={()=>setMethod('snowball')} className={`pill-btn text-sm ${method==='snowball'?'btn-primary':'btn-ghost'}`}>Snowball</button>
             </div>
           </div>
+          <p className="text-xs text-[var(--ink-soft)] mb-3">{method === "avalanche" ? "Highest interest first: costs the least overall." : "Smallest balance first: quicker wins, usually a little more interest."}</p>
+          {strategy?.payable === false && (
+            <div className="card p-4 nudge-red text-sm mb-3" role="alert" data-testid="debt-not-payable">
+              At these payments your debts would never be cleared, because interest grows as fast as you pay. Move the slider below to see how much extra it takes, and ask your lender about lower-interest options.
+            </div>
+          )}
           <div className="grid grid-cols-3 gap-2 mb-3">
             <div className="card p-3">
               <div className="text-xs text-[var(--ink-soft)]">Payoff time</div>
-              <div className="text-2xl font-bold">{strategy?.months ?? '–'}<span className="text-sm font-normal"> mo</span></div>
+              <div className="text-2xl font-bold">{strategy?.months ?? '–'}{strategy?.months != null && <span className="text-sm font-normal"> mo</span>}</div>
             </div>
             <div className="card p-3">
               <div className="text-xs text-[var(--ink-soft)]">Total interest</div>
-              <div className="text-2xl font-bold" style={{color:'#F43F5E'}}>₹{Math.round(strategy?.total_interest ?? 0).toLocaleString('en-IN')}</div>
+              <div className="text-2xl font-bold" style={{color:'#F43F5E'}}>{inr(strategy?.total_interest)}</div>
             </div>
             <div className="card p-3">
               <div className="text-xs text-[var(--ink-soft)]">Order</div>
@@ -156,15 +165,15 @@ export default function Debts() {
             </div>
           </div>
           <div>
-            <label className="text-xs text-[var(--ink-soft)]">Extra monthly payment: <b>{inr(extra)}</b></label>
-            <input data-testid="extra-slider" type="range" min="0" max="10000" step="500" value={extra} onChange={e=>setExtra(parseInt(e.target.value))} className="w-full"/>
+            <label htmlFor="extra-slider" className="text-xs text-[var(--ink-soft)]">Extra monthly payment: <b>{inr(extra)}</b></label>
+            <input id="extra-slider" data-testid="extra-slider" type="range" min="0" max="10000" step="500" value={extra} onChange={e=>setExtra(parseInt(e.target.value))} className="w-full"/>
           </div>
           <div className="h-40 mt-3">
             <ResponsiveContainer>
               <LineChart data={strategy?.schedule || []}>
                 <XAxis dataKey="month" hide/>
                 <YAxis hide/>
-                <Tooltip formatter={(v)=>`₹${Math.round(v).toLocaleString('en-IN')}`} labelFormatter={(l)=>`Month ${l}`}/>
+                <Tooltip formatter={(v)=>[inr(v), "Remaining"]} labelFormatter={(l)=>`Month ${l}`}/>
                 <Line type="monotone" dataKey="remaining_total" stroke="#F97316" strokeWidth={2.5} dot={false}/>
               </LineChart>
             </ResponsiveContainer>

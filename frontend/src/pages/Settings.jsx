@@ -4,12 +4,14 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useTheme } from "@/lib/theme";
 import { CURRENCIES, getCurrency, setCurrencyLocal } from "@/lib/currency";
+import { attempt } from "@/lib/useLoad";
+import AccountSettings from "@/components/AccountSettings";
 import { toast } from "sonner";
 import { Sun, Moon, Monitor, LogOut, User, Bell, Palette } from "lucide-react";
 
-function Toggle({ on, onClick, tid }) {
+function Toggle({ on, onClick, tid, label }) {
   return (
-    <button type="button" data-testid={tid} onClick={onClick} aria-pressed={on}
+    <button type="button" data-testid={tid} onClick={onClick} aria-pressed={on} aria-label={label}
       className="relative w-11 h-6 rounded-full transition-colors"
       style={{ background: on ? "var(--green)" : "var(--border)" }}>
       <span className="absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all" style={{ left: on ? "22px" : "2px" }} />
@@ -32,15 +34,17 @@ export default function Settings() {
 
   const saveProfile = async () => {
     if (!name.trim()) return;
-    const { data } = await api.patch("/me", { name: name.trim() });
+    const data = await attempt(() => api.patch("/me", { name: name.trim() }), "Couldn't save your name. Please try again.");
+    if (!data) return;
     setUser(data);
     toast.success("Profile updated");
   };
 
   const saveCurrency = async (c) => {
+    const data = await attempt(() => api.patch("/me", { currency: c }), "Couldn't change the currency. Please try again.");
+    if (!data) return;
     setCurrency(c);
     setCurrencyLocal(c);
-    const { data } = await api.patch("/me", { currency: c });
     setUser(data);
     toast.success(`Currency set to ${c}`);
   };
@@ -48,8 +52,9 @@ export default function Settings() {
   const togglePref = async (key) => {
     const next = { ...np, [key]: !np[key] };
     setNp(next);
-    const { data } = await api.patch("/me", { notif_prefs: next });
-    setUser(data);
+    const data = await attempt(() => api.patch("/me", { notif_prefs: next }), "Couldn't save that. Please try again.");
+    if (data) setUser(data);
+    else setNp(np); // put the switch back: it wasn't saved
   };
 
   const doLogout = async () => { await logout(); nav("/"); };
@@ -71,15 +76,15 @@ export default function Settings() {
         <div className="flex items-center gap-2 font-bold mb-4"><User size={17} /> Profile</div>
         <div className="space-y-3">
           <div>
-            <label className="text-xs font-semibold text-[var(--ink-soft)]">Name</label>
+            <label htmlFor="settings-name" className="text-xs font-semibold text-[var(--ink-soft)]">Name</label>
             <div className="flex gap-2 mt-1">
-              <input data-testid="settings-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
+              <input id="settings-name" maxLength={60} data-testid="settings-name" className="input" value={name} onChange={(e) => setName(e.target.value)} />
               <button data-testid="settings-save-name" onClick={saveProfile} className="pill-btn btn-primary text-sm whitespace-nowrap">Save</button>
             </div>
           </div>
           <div>
-            <label className="text-xs font-semibold text-[var(--ink-soft)]">Email</label>
-            <input data-testid="settings-email" className="input mt-1 opacity-70" value={user?.email || ""} readOnly />
+            <label htmlFor="settings-email" className="text-xs font-semibold text-[var(--ink-soft)]">Email</label>
+            <input id="settings-email" data-testid="settings-email" className="input mt-1 opacity-70" value={user?.email || ""} readOnly />
           </div>
         </div>
       </div>
@@ -88,15 +93,15 @@ export default function Settings() {
         <div className="flex items-center gap-2 font-bold mb-4"><Palette size={17} /> Appearance</div>
         <div className="flex gap-2 flex-wrap">
           {THEMES.map((t) => (
-            <button key={t.id} data-testid={`theme-${t.id}`} onClick={() => setTheme(t.id)}
+            <button key={t.id} data-testid={`theme-${t.id}`} aria-pressed={theme === t.id} onClick={() => setTheme(t.id)}
               className={`pill-btn text-sm inline-flex items-center gap-2 ${theme === t.id ? "btn-primary" : "btn-ghost"}`}>
               <t.icon size={15} /> {t.label}
             </button>
           ))}
         </div>
         <div className="mt-5">
-          <label className="text-xs font-semibold text-[var(--ink-soft)]">Currency</label>
-          <select data-testid="settings-currency" className="input mt-1 max-w-[200px]" value={currency} onChange={(e) => saveCurrency(e.target.value)}>
+          <label htmlFor="settings-currency" className="text-xs font-semibold text-[var(--ink-soft)]">Currency</label>
+          <select id="settings-currency" data-testid="settings-currency" className="input mt-1 max-w-[200px]" value={currency} onChange={(e) => saveCurrency(e.target.value)}>
             {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
           <div className="text-xs text-[var(--ink-soft)] mt-1">Changes the currency symbol shown across the app. Amounts are not converted.</div>
@@ -108,7 +113,7 @@ export default function Settings() {
         <div className="space-y-4">
           {[
             ["risk_alerts", "Risk alerts", "Low-balance and budget-breach warnings"],
-            ["spending_alerts", "Spending alerts", "Heads-up when a budget crosses 80%"],
+            ["spending_alerts", "Spending alerts", "Budgets crossing 80% and payments due soon"],
             ["goal_alerts", "Goal wins", "Celebrations when you're ahead on goals"],
           ].map(([key, label, sub]) => (
             <div key={key} className="flex items-center justify-between gap-4">
@@ -116,11 +121,13 @@ export default function Settings() {
                 <div className="font-semibold text-sm">{label}</div>
                 <div className="text-xs text-[var(--ink-soft)]">{sub}</div>
               </div>
-              <Toggle on={np[key]} onClick={() => togglePref(key)} tid={`toggle-${key}`} />
+              <Toggle on={np[key]} onClick={() => togglePref(key)} tid={`toggle-${key}`} label={label} />
             </div>
           ))}
         </div>
       </div>
+
+      <AccountSettings />
 
       <div className="card p-6" data-testid="settings-account">
         <button data-testid="settings-logout" onClick={doLogout} className="pill-btn btn-ghost inline-flex items-center gap-2 text-sm">

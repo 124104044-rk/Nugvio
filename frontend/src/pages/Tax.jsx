@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { api } from "@/lib/api";
+import { inr } from "@/lib/currency";
+import { attempt } from "@/lib/useLoad";
+import { toast } from "sonner";
 import { Calculator, Info } from "lucide-react";
 
 export default function Tax() {
   const [income, setIncome] = useState(1200000);
-  const [regime, setRegime] = useState("new");
   const [d80c, setD80c] = useState(150000);
   const [hra, setHra] = useState(120000);
   const [other, setOther] = useState(0);
@@ -12,14 +14,15 @@ export default function Tax() {
   const [busy, setBusy] = useState(false);
 
   const estimate = async () => {
+    if (!(parseFloat(income) >= 0)) { toast.error("Enter your yearly income, like 1200000."); return; }
     setBusy(true);
-    try {
-      const { data } = await api.post("/tax/estimate", {
-        annual_income: parseFloat(income), regime,
-        deductions_80c: parseFloat(d80c), hra: parseFloat(hra), other_deductions: parseFloat(other),
-      });
-      setResult(data);
-    } finally { setBusy(false); }
+    const data = await attempt(() => api.post("/tax/estimate", {
+      annual_income: parseFloat(income), regime: "new", // both regimes are always compared
+      // An empty box means nothing claimed.
+      deductions_80c: parseFloat(d80c) || 0, hra: parseFloat(hra) || 0, other_deductions: parseFloat(other) || 0,
+    }), "Couldn't work out the estimate. Please try again.");
+    if (data) setResult(data);
+    setBusy(false);
   };
 
   return (
@@ -31,25 +34,21 @@ export default function Tax() {
 
       <div className="grid md:grid-cols-2 gap-5">
         <div className="card p-6" data-testid="tax-form">
-          <div className="text-xs text-[var(--ink-soft)]">Annual income (₹)</div>
-          <input data-testid="tax-income" className="input mt-1" type="number" value={income} onChange={e=>setIncome(e.target.value)}/>
-          <div className="text-xs text-[var(--ink-soft)] mt-4">Regime you prefer to see first</div>
-          <div className="flex gap-2 mt-1">
-            <button onClick={()=>setRegime('new')} className={`pill-btn text-sm ${regime==='new'?'btn-primary':'btn-ghost'}`}>New</button>
-            <button onClick={()=>setRegime('old')} className={`pill-btn text-sm ${regime==='old'?'btn-primary':'btn-ghost'}`}>Old</button>
-          </div>
-          <div className="grid grid-cols-3 gap-3 mt-4">
+          <label htmlFor="tax-income" className="text-xs text-[var(--ink-soft)]">Yearly income before tax (₹)</label>
+          <input id="tax-income" min="0" data-testid="tax-income" className="input mt-1" type="number" value={income} onChange={e=>setIncome(e.target.value)}/>
+          <div className="text-xs text-[var(--ink-soft)] mt-4">Deductions below only count in the old regime.</div>
+          <div className="grid sm:grid-cols-3 gap-3 mt-3">
             <div>
-              <div className="text-xs text-[var(--ink-soft)]">80C (LIC, PPF, ELSS)</div>
-              <input data-testid="tax-80c" className="input mt-1" type="number" value={d80c} onChange={e=>setD80c(e.target.value)}/>
+              <label htmlFor="tax-80c" className="text-xs text-[var(--ink-soft)]">80C (LIC, PPF, ELSS)</label>
+              <input id="tax-80c" min="0" data-testid="tax-80c" className="input mt-1" type="number" value={d80c} onChange={e=>setD80c(e.target.value)}/>
             </div>
             <div>
-              <div className="text-xs text-[var(--ink-soft)]">HRA claimed</div>
-              <input data-testid="tax-hra" className="input mt-1" type="number" value={hra} onChange={e=>setHra(e.target.value)}/>
+              <label htmlFor="tax-hra" className="text-xs text-[var(--ink-soft)]">HRA claimed</label>
+              <input id="tax-hra" min="0" data-testid="tax-hra" className="input mt-1" type="number" value={hra} onChange={e=>setHra(e.target.value)}/>
             </div>
             <div>
-              <div className="text-xs text-[var(--ink-soft)]">Other deductions</div>
-              <input data-testid="tax-other" className="input mt-1" type="number" value={other} onChange={e=>setOther(e.target.value)}/>
+              <label htmlFor="tax-other" className="text-xs text-[var(--ink-soft)]">Other deductions</label>
+              <input id="tax-other" min="0" data-testid="tax-other" className="input mt-1" type="number" value={other} onChange={e=>setOther(e.target.value)}/>
             </div>
           </div>
           <button data-testid="tax-estimate" onClick={estimate} disabled={busy} className="pill-btn btn-primary mt-5 inline-flex items-center gap-2">
@@ -62,19 +61,19 @@ export default function Tax() {
           {!result && <div className="text-[var(--ink-soft)]">Punch in your numbers to see the comparison.</div>}
           {result && (
             <>
-              <div className="text-xs text-[var(--ink-soft)]">Recommended for you</div>
+              <div className="text-xs text-[var(--ink-soft)]">Lower tax with these numbers</div>
               <div className="text-3xl font-bold uppercase" style={{color: result.recommended==='new' ? 'var(--blue)':'var(--orange)'}}>
                 {result.recommended} regime
               </div>
-              <div className="text-sm mt-1">You could save <b>₹{Math.round(result.savings).toLocaleString('en-IN')}</b> by choosing this regime.</div>
+              <div className="text-sm mt-1">{result.savings > 0 ? <>About <b>{inr(result.savings)}</b> less than the other regime.</> : "Both regimes come to the same tax."}</div>
               <div className="grid grid-cols-2 gap-3 mt-5">
                 <div className={`card p-4 ${result.recommended==='new'?'nudge-green':''}`}>
                   <div className="text-xs text-[var(--ink-soft)]">New regime tax</div>
-                  <div className="text-2xl font-bold">₹{Math.round(result.new_regime_tax).toLocaleString('en-IN')}</div>
+                  <div className="text-2xl font-bold">{inr(result.new_regime_tax)}</div>
                 </div>
                 <div className={`card p-4 ${result.recommended==='old'?'nudge-green':''}`}>
                   <div className="text-xs text-[var(--ink-soft)]">Old regime tax</div>
-                  <div className="text-2xl font-bold">₹{Math.round(result.old_regime_tax).toLocaleString('en-IN')}</div>
+                  <div className="text-2xl font-bold">{inr(result.old_regime_tax)}</div>
                 </div>
               </div>
               <div className="mt-4 text-xs text-[var(--ink-soft)]">{result.note}</div>

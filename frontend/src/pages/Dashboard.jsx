@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { inr, moneyText } from "@/lib/currency";
+import { showDate } from "@/lib/dates";
+import SetupCard from "@/components/SetupCard";
 import { useAuth } from "@/lib/auth";
 import { Bot, TrendingUp, ShieldAlert, Trophy, ArrowRight, Coins } from "lucide-react";
 import { RadialBarChart, RadialBar, PolarAngleAxis, ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip } from "recharts";
@@ -64,6 +66,8 @@ export default function Dashboard() {
         </div>
       )}
 
+      <SetupCard />
+
       {/* Top nudge banner */}
       {nudges[0] && (
         <div className={`card p-5 ${toneClass(nudges[0].tone)}`} data-testid="dash-top-nudge">
@@ -71,8 +75,8 @@ export default function Dashboard() {
             <div className="p-2 rounded-full bg-white border border-[var(--border)]"><Bot size={20}/></div>
             <div className="flex-1">
               <div className="text-xs uppercase tracking-wider text-[var(--ink-soft)] font-semibold">Next best action</div>
-              <div className="text-lg font-semibold mt-1">{nudges[0].title}</div>
-              <div className="text-sm text-[var(--ink-soft)] mt-1">{nudges[0].message}</div>
+              <div className="text-lg font-semibold mt-1">{moneyText(nudges[0].title)}</div>
+              <div className="text-sm text-[var(--ink-soft)] mt-1">{moneyText(nudges[0].message)}</div>
             </div>
             <Link to="/app/actions" className="pill-btn btn-primary text-sm inline-flex items-center gap-2" data-testid="act-now-btn">
               Act now <ArrowRight size={16}/>
@@ -86,7 +90,7 @@ export default function Dashboard() {
         {/* Health score */}
         <div className="card p-6 col-span-12 md:col-span-5" data-testid="dash-health-score">
           <div className="text-xs text-[var(--ink-soft)]">Financial Health Score</div>
-          <div className="flex items-center gap-6 mt-3">
+          <div className="flex flex-wrap items-center gap-6 mt-3">
             <div className="w-40 h-40">
               <ResponsiveContainer>
                 <RadialBarChart innerRadius="70%" outerRadius="100%" data={[{name:'s', value: score?.overall ?? 0, fill: score?.overall>=70?'#16A34A':score?.overall>=40?'#F97316':'#F43F5E'}]} startAngle={90} endAngle={-270}>
@@ -121,7 +125,11 @@ export default function Dashboard() {
         <div className="card p-6 col-span-12 md:col-span-4" data-testid="dash-cashflow">
           <div className="text-xs text-[var(--ink-soft)]">30-day cashflow forecast</div>
           <div className="text-lg font-semibold">{cashflow ? `Avg daily spend ${inr(cashflow.avg_daily_spend ?? 0)}` : emptyText("cashflow", "No spending data yet.")}</div>
-          <div className="h-32 mt-2">
+          {cashflow && !cashflow.forecast?.length ? (
+            <p className="text-sm text-[var(--ink-soft)] mt-2" data-testid="dash-no-balance">
+              <Link to="/app/networth" className="font-semibold text-[var(--blue)]">Add your bank balance</Link> to see where the month is heading.
+            </p>
+          ) : <div className="h-32 mt-2">
             <ResponsiveContainer>
               <AreaChart data={cashflow?.forecast ?? []}>
                 <defs>
@@ -132,14 +140,14 @@ export default function Dashboard() {
                 </defs>
                 <XAxis dataKey="day" hide/>
                 <YAxis hide/>
-                <Tooltip formatter={(v)=>inr(v)} labelFormatter={(l)=>`Day ${l}`}/>
+                <Tooltip formatter={(v)=>[inr(v), "Balance"]} labelFormatter={(l)=>`In ${l} day${l === 1 ? "" : "s"}`}/>
                 <Area type="monotone" dataKey="balance" stroke="#2563EB" strokeWidth={2} fill="url(#g1)"/>
               </AreaChart>
             </ResponsiveContainer>
-          </div>
+          </div>}
           {cashflow?.warnings?.[0] && (
             <div className="text-xs mt-1 flex items-center gap-1" style={{color:'var(--coral)'}}>
-              <ShieldAlert size={14}/> {cashflow.warnings[0].message}
+              <ShieldAlert size={14}/> {moneyText(cashflow.warnings[0].message)}
             </div>
           )}
         </div>
@@ -153,8 +161,8 @@ export default function Dashboard() {
           <div className="space-y-3">
             {nudges.slice(1).map((n, i) => (
               <div key={n.id} className={`card p-4 ${toneClass(n.tone)} animate-slide`} style={{animationDelay:`${i*40}ms`}}>
-                <div className="font-semibold">{n.title}</div>
-                <div className="text-sm text-[var(--ink-soft)]">{n.message}</div>
+                <div className="font-semibold">{moneyText(n.title)}</div>
+                <div className="text-sm text-[var(--ink-soft)]">{moneyText(n.message)}</div>
               </div>
             ))}
             {nudges.length <= 1 && <div className="text-sm text-[var(--ink-soft)]">{emptyText("nudges", "All quiet. Keep the discipline.")}</div>}
@@ -164,7 +172,7 @@ export default function Dashboard() {
         {/* Recent expenses */}
         <div className="card p-6 col-span-12 md:col-span-5" data-testid="dash-recent-expenses">
           <div className="flex items-center justify-between mb-3">
-            <div className="text-lg font-semibold">Recent expenses</div>
+            <div className="text-lg font-semibold">Recent transactions</div>
             <Link to="/app/expenses" className="text-sm font-semibold text-[var(--blue)]">View all →</Link>
           </div>
           <div className="divide-y divide-[var(--border)]">
@@ -172,12 +180,12 @@ export default function Dashboard() {
               <div key={e.id} className="py-2 flex items-center justify-between">
                 <div>
                   <div className="text-sm font-semibold">{e.description}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">{e.category} · {new Date(e.date).toLocaleDateString()}</div>
+                  <div className="text-xs text-[var(--ink-soft)]">{e.category} · {showDate(e.date)}</div>
                 </div>
-                <div className="font-bold">{inr(e.amount)}</div>
+                <div className="font-bold" style={{ color: e.type === "income" ? "#15803D" : "inherit" }}>{e.type === "income" ? "+" : ""}{inr(e.amount)}</div>
               </div>
             ))}
-            {expenses.length===0 && <div className="text-sm text-[var(--ink-soft)] py-3">{emptyText("expenses", "No expenses yet — add one from the Expenses tab.")}</div>}
+            {expenses.length===0 && <div className="text-sm text-[var(--ink-soft)] py-3">{emptyText("expenses", "No expenses yet. Add one from Transactions.")}</div>}
           </div>
         </div>
 

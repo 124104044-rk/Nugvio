@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
-import { api } from "@/lib/api";
-import { inr } from "@/lib/currency";
+import { api, apiErrorMessage } from "@/lib/api";
+import { inr, inrShort, sym } from "@/lib/currency";
+import { isoDay, showDate } from "@/lib/dates";
+import { attempt, confirmDelete } from "@/lib/useLoad";
+import LoadStatus from "@/components/LoadStatus";
 import { toast } from "sonner";
 import { Plus, Trash2, Play, Pause, TrendingUp, TrendingDown, Wallet, PieChart } from "lucide-react";
 import { AreaChart, Area, XAxis, YAxis, ResponsiveContainer, Tooltip } from "recharts";
@@ -16,9 +19,12 @@ export default function Investments() {
   const [tab, setTab] = useState("holdings");
 
   const [hForm, setHForm] = useState({ name: "", kind: "MF", units: "", avg_price: "", current_price: "" });
-  const [sForm, setSForm] = useState({ name: "", monthly_amount: "", start_date: new Date().toISOString().slice(0, 10), expected_return: "12" });
+  const [sForm, setSForm] = useState({ name: "", monthly_amount: "", start_date: isoDay(), expected_return: "12" });
 
+  const [status, setStatus] = useState({ error: null, loading: true });
   const load = async () => {
+    setStatus((x) => ({ ...x, loading: true }));
+    try {
     const [s, h, sp, p] = await Promise.all([
       api.get("/investments/summary"),
       api.get("/investments/holdings"),
@@ -26,16 +32,20 @@ export default function Investments() {
       api.get("/investments/projection"),
     ]);
     setSummary(s.data); setHoldings(h.data); setSips(sp.data); setProj(p.data);
+    setStatus({ error: null, loading: false });
+    } catch (e) {
+      setStatus({ loading: false, error: apiErrorMessage(e, "Couldn't load your investments right now. Your data is safe.") });
+    }
   };
   useEffect(() => { load(); }, []);
 
   const addHolding = async (e) => {
     e.preventDefault();
-    if (!hForm.name || !hForm.units || !hForm.avg_price || !hForm.current_price) return;
-    await api.post("/investments/holdings", {
+    if (!hForm.name.trim() || !hForm.units || !hForm.avg_price || !hForm.current_price) { toast.error("Fill in every box to add a holding."); return; }
+    if (!await attempt(() => api.post("/investments/holdings", {
       name: hForm.name, kind: hForm.kind,
       units: parseFloat(hForm.units), avg_price: parseFloat(hForm.avg_price), current_price: parseFloat(hForm.current_price),
-    });
+    }), "Couldn't add the holding. Please try again.")) return;
     setHForm({ name: "", kind: "MF", units: "", avg_price: "", current_price: "" });
     toast.success("Holding added");
     load();
@@ -43,26 +53,31 @@ export default function Investments() {
 
   const addSip = async (e) => {
     e.preventDefault();
-    if (!sForm.name || !sForm.monthly_amount) return;
-    await api.post("/investments/sips", {
+    if (!sForm.name.trim() || !sForm.monthly_amount || !sForm.start_date || sForm.expected_return === "") { toast.error("Fill in every box to add a SIP."); return; }
+    if (!await attempt(() => api.post("/investments/sips", {
       name: sForm.name, monthly_amount: parseFloat(sForm.monthly_amount),
-      start_date: sForm.start_date, expected_return: parseFloat(sForm.expected_return || "12"),
-    });
-    setSForm({ name: "", monthly_amount: "", start_date: new Date().toISOString().slice(0, 10), expected_return: "12" });
+      start_date: sForm.start_date, expected_return: parseFloat(sForm.expected_return),
+    }), "Couldn't add the SIP. Please try again.")) return;
+    setSForm({ name: "", monthly_amount: "", start_date: isoDay(), expected_return: "12" });
     toast.success("SIP added");
     load();
   };
 
-  const delHolding = async (id) => { await api.delete(`/investments/holdings/${id}`); load(); };
-  const delSip = async (id) => { await api.delete(`/investments/sips/${id}`); load(); };
-  const toggleSip = async (s) => { await api.patch(`/investments/sips/${s.id}`, { active: !s.active }); load(); };
-  const updatePrice = async (h) => {
-    const v = window.prompt(`Update current price for ${h.name}`, h.current_price);
-    if (v === null || isNaN(parseFloat(v))) return;
-    await api.patch(`/investments/holdings/${h.id}`, { current_price: parseFloat(v) });
-    toast.success("Price updated");
-    load();
+  const delHolding = async (h) => {
+    if (confirmDelete(`"${h.name}"`) && await attempt(() => api.delete(`/investments/holdings/${h.id}`), "Couldn't delete this.")) load();
   };
+  const delSip = async (s) => {
+    if (confirmDelete(`"${s.name}"`) && await attempt(() => api.delete(`/investments/sips/${s.id}`), "Couldn't delete this.")) load();
+  };
+  const toggleSip = async (s) => { if (await attempt(() => api.patch(`/investments/sips/${s.id}`, { active: !s.active }), "Couldn't update the SIP.")) load(); };
+  const updatePrice = async (h) => {
+    const v = window.prompt(`Current price of one unit of ${h.name}`, h.current_price);
+    if (v === null) return;
+    const n = Number(v.replace(/[₹,\s]/g, ""));
+    if (!v.trim() || !Number.isFinite(n)) { toast.error("Please enter a number, like 118.60."); return; }
+    if (await attempt(() => api.patch(`/investments/holdings/${h.id}`, { current_price: n }), "Couldn't update the price.")) { toast.success("Price updated"); load(); }
+  };
+  const pct = (n) => `${n > 0 ? "+" : ""}${n}%`;
 
   const gainPos = (summary?.gain ?? 0) >= 0;
 
@@ -70,8 +85,9 @@ export default function Investments() {
     <div className="space-y-6">
       <div>
         <h1 className="text-4xl font-bold">Investments</h1>
-        <p className="text-[var(--ink-soft)] mt-1">Your SIPs and portfolio — wealth alongside your spending.</p>
+        <p className="text-[var(--ink-soft)] mt-1">Your SIPs and portfolio, using the prices you enter. NugVio doesn't fetch live market prices.</p>
       </div>
+      <LoadStatus data={summary} {...status} reload={load} />
 
       <div className="grid md:grid-cols-4 gap-4">
         <div className="card p-5" data-testid="invest-stat-invested">
@@ -101,11 +117,11 @@ export default function Investments() {
         <div className="card p-6 lg:col-span-2" data-testid="invest-projection">
           <div className="flex items-end justify-between mb-2">
             <div>
-              <h2 className="text-lg font-bold">SIP wealth projection</h2>
-              <p className="text-xs text-[var(--ink-soft)]">{inr(proj?.monthly_sip ?? 0)}/mo at {proj?.avg_return_pct ?? 0}% avg return · 10 years</p>
+              <h2 className="text-lg font-bold">SIP illustration, not a forecast</h2>
+              <p className="text-xs text-[var(--ink-soft)]">{inr(proj?.monthly_sip ?? 0)}/month for 10 years, if it earned {proj?.avg_return_pct ?? 0}% every year (your own assumption)</p>
             </div>
             <div className="text-right">
-              <div className="text-xs text-[var(--ink-soft)]">Projected value</div>
+              <div className="text-xs text-[var(--ink-soft)]">Would become</div>
               <div className="text-2xl font-bold" style={{ color: "#16A34A" }}>{inr(proj?.final_value ?? 0)}</div>
             </div>
           </div>
@@ -119,13 +135,16 @@ export default function Investments() {
                   </linearGradient>
                 </defs>
                 <XAxis dataKey="year" tick={{ fontSize: 11 }} tickFormatter={(y) => `Y${y}`} />
-                <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `${Math.round(v / 100000)}L`} width={36} />
+                <YAxis tick={{ fontSize: 11 }} tickFormatter={inrShort} width={44} />
                 <Tooltip formatter={(v, n) => [inr(v), n === "value" ? "Value" : "Invested"]} labelFormatter={(y) => `Year ${y}`} />
                 <Area type="monotone" dataKey="invested" stroke="#94A3B8" strokeDasharray="4 4" fill="none" />
                 <Area type="monotone" dataKey="value" stroke="#16A34A" strokeWidth={2} fill="url(#gv)" />
               </AreaChart>
             </ResponsiveContainer>
           </div>
+          <p className="text-xs text-[var(--ink-soft)] mt-2" data-testid="projection-note">
+            Of that, {inr(proj?.total_invested ?? 0)} is money you put in. Real returns go up and down each year and can be negative. Past returns don't predict future ones.
+          </p>
         </div>
 
         <div className="card p-6" data-testid="invest-allocation">
@@ -146,27 +165,27 @@ export default function Investments() {
           </div>
           {summary?.best && (
             <div className="mt-4 pt-4 border-t border-[var(--border)] text-sm space-y-1">
-              <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Best</span><span className="font-semibold" style={{ color: "#16A34A" }}>{summary.best.name} +{summary.best.pct}%</span></div>
-              {summary.worst && <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Worst</span><span className="font-semibold" style={{ color: "#F43F5E" }}>{summary.worst.name} {summary.worst.pct}%</span></div>}
+              <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Best</span><span className="font-semibold" style={{ color: summary.best.pct >= 0 ? "#16A34A" : "#F43F5E" }}>{summary.best.name} {pct(summary.best.pct)}</span></div>
+              {summary.worst && <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Worst</span><span className="font-semibold" style={{ color: summary.worst.pct >= 0 ? "#16A34A" : "#F43F5E" }}>{summary.worst.name} {pct(summary.worst.pct)}</span></div>}
             </div>
           )}
         </div>
       </div>
 
       <div className="flex gap-2">
-        <button data-testid="invest-tab-holdings" onClick={() => setTab("holdings")} className={`pill-btn ${tab === "holdings" ? "btn-primary" : "btn-ghost"}`}>Portfolio ({holdings.length})</button>
-        <button data-testid="invest-tab-sips" onClick={() => setTab("sips")} className={`pill-btn ${tab === "sips" ? "btn-primary" : "btn-ghost"}`}>SIPs ({sips.length})</button>
+        <button aria-pressed={tab === "holdings"} data-testid="invest-tab-holdings" onClick={() => setTab("holdings")} className={`pill-btn ${tab === "holdings" ? "btn-primary" : "btn-ghost"}`}>Portfolio ({holdings.length})</button>
+        <button aria-pressed={tab === "sips"} data-testid="invest-tab-sips" onClick={() => setTab("sips")} className={`pill-btn ${tab === "sips" ? "btn-primary" : "btn-ghost"}`}>SIPs ({sips.length})</button>
       </div>
 
       {tab === "holdings" && (
         <>
           <form onSubmit={addHolding} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="holding-form">
-            <input data-testid="holding-name" className="input md:col-span-3" placeholder="Fund / stock name" value={hForm.name} onChange={(e) => setHForm({ ...hForm, name: e.target.value })} />
-            <select data-testid="holding-kind" className="input md:col-span-2" value={hForm.kind} onChange={(e) => setHForm({ ...hForm, kind: e.target.value })}>{KINDS.map((k) => <option key={k}>{k}</option>)}</select>
-            <input data-testid="holding-units" className="input md:col-span-2" type="number" step="0.001" placeholder="Units" value={hForm.units} onChange={(e) => setHForm({ ...hForm, units: e.target.value })} />
-            <input data-testid="holding-avg-price" className="input md:col-span-2" type="number" step="0.01" placeholder="Avg buy ₹" value={hForm.avg_price} onChange={(e) => setHForm({ ...hForm, avg_price: e.target.value })} />
-            <input data-testid="holding-current-price" className="input md:col-span-2" type="number" step="0.01" placeholder="Current ₹" value={hForm.current_price} onChange={(e) => setHForm({ ...hForm, current_price: e.target.value })} />
-            <button data-testid="holding-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center"><Plus size={16} /></button>
+            <input data-testid="holding-name" className="input md:col-span-3" aria-label="Name" maxLength={200} placeholder="Fund / stock name" value={hForm.name} onChange={(e) => setHForm({ ...hForm, name: e.target.value })} />
+            <select aria-label="Type" data-testid="holding-kind" className="input md:col-span-2" value={hForm.kind} onChange={(e) => setHForm({ ...hForm, kind: e.target.value })}>{KINDS.map((k) => <option key={k}>{k}</option>)}</select>
+            <input data-testid="holding-units" className="input md:col-span-2" type="number" min="0.0001" step="any" aria-label="Units" placeholder="Units" value={hForm.units} onChange={(e) => setHForm({ ...hForm, units: e.target.value })} />
+            <input data-testid="holding-avg-price" className="input md:col-span-2" type="number" min="0" step="any" aria-label="Average buying price" placeholder={`Avg buy ${sym()}`} value={hForm.avg_price} onChange={(e) => setHForm({ ...hForm, avg_price: e.target.value })} />
+            <input data-testid="holding-current-price" className="input md:col-span-2" type="number" min="0" step="any" aria-label="Current price" placeholder={`Current ${sym()}`} value={hForm.current_price} onChange={(e) => setHForm({ ...hForm, current_price: e.target.value })} />
+            <button aria-label="Add holding" data-testid="holding-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center"><Plus size={16} /></button>
           </form>
 
           <div className="card p-0 overflow-x-auto" data-testid="holdings-list">
@@ -183,7 +202,7 @@ export default function Investments() {
               <div key={h.id} className="grid grid-cols-12 gap-2 p-4 items-center border-b border-[var(--border)] animate-slide" style={{ animationDelay: `${i * 20}ms` }}>
                 <div className="col-span-3">
                   <div className="font-semibold">{h.name}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">{h.units} units @ ₹{Number(h.avg_price).toLocaleString("en-IN")}</div>
+                  <div className="text-xs text-[var(--ink-soft)]">{h.units} units bought at {inr(h.avg_price)} each</div>
                 </div>
                 <div className="col-span-1"><span className="chip"><span className="tag-dot" style={{ background: KIND_COLOR[h.kind] || "#64748B" }} />{h.kind}</span></div>
                 <div className="col-span-2 text-right font-semibold">{inr(h.invested)}</div>
@@ -192,12 +211,12 @@ export default function Investments() {
                   {h.gain >= 0 ? "+" : ""}{inr(h.gain)} <span className="text-xs font-semibold">({h.gain_pct}%)</span>
                 </div>
                 <div className="col-span-2 flex justify-end gap-1">
-                  <button data-testid={`holding-price-${h.id}`} onClick={() => updatePrice(h)} className="pill-btn btn-ghost text-xs px-3 py-1">Update ₹</button>
-                  <button data-testid={`holding-del-${h.id}`} onClick={() => delHolding(h.id)} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E" /></button>
+                  <button data-testid={`holding-price-${h.id}`} onClick={() => updatePrice(h)} className="pill-btn btn-ghost text-xs px-3 py-1">Update price</button>
+                  <button data-testid={`holding-del-${h.id}`} onClick={() => delHolding(h)} aria-label={`Delete ${h.name}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E" /></button>
                 </div>
               </div>
             ))}
-            {holdings.length === 0 && <div className="p-6 text-[var(--ink-soft)]">No holdings yet. Add your first investment above.</div>}
+            {summary && holdings.length === 0 && <div className="p-6 text-[var(--ink-soft)]">No holdings yet. Add your first investment above.</div>}
             </div>
           </div>
         </>
@@ -206,11 +225,11 @@ export default function Investments() {
       {tab === "sips" && (
         <>
           <form onSubmit={addSip} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="sip-form">
-            <input data-testid="sip-name" className="input md:col-span-4" placeholder="SIP name (e.g. Nifty 50 Index)" value={sForm.name} onChange={(e) => setSForm({ ...sForm, name: e.target.value })} />
-            <input data-testid="sip-amount" className="input md:col-span-2" type="number" step="1" placeholder="₹/month" value={sForm.monthly_amount} onChange={(e) => setSForm({ ...sForm, monthly_amount: e.target.value })} />
-            <input data-testid="sip-start" className="input md:col-span-2" type="date" value={sForm.start_date} onChange={(e) => setSForm({ ...sForm, start_date: e.target.value })} />
-            <input data-testid="sip-return" className="input md:col-span-3" type="number" step="0.5" placeholder="Expected return %" value={sForm.expected_return} onChange={(e) => setSForm({ ...sForm, expected_return: e.target.value })} />
-            <button data-testid="sip-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center"><Plus size={16} /></button>
+            <input data-testid="sip-name" className="input md:col-span-4" aria-label="SIP name" maxLength={200} placeholder="SIP name (e.g. index fund)" value={sForm.name} onChange={(e) => setSForm({ ...sForm, name: e.target.value })} />
+            <input data-testid="sip-amount" className="input md:col-span-2" type="number" min="1" step="1" aria-label="Amount per month" placeholder={`${sym()}/month`} value={sForm.monthly_amount} onChange={(e) => setSForm({ ...sForm, monthly_amount: e.target.value })} />
+            <input aria-label="Start date" data-testid="sip-start" className="input md:col-span-2" type="date" value={sForm.start_date} onChange={(e) => setSForm({ ...sForm, start_date: e.target.value })} />
+            <input data-testid="sip-return" className="input md:col-span-3" type="number" step="0.1" aria-label="Assumed return, percent a year" placeholder="Assumed return % a year" value={sForm.expected_return} onChange={(e) => setSForm({ ...sForm, expected_return: e.target.value })} />
+            <button aria-label="Add SIP" data-testid="sip-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center"><Plus size={16} /></button>
           </form>
 
           <div className="card p-0 overflow-x-auto" data-testid="sips-list">
@@ -219,31 +238,46 @@ export default function Investments() {
               <div className="col-span-4">SIP</div>
               <div className="col-span-2 text-right">Monthly</div>
               <div className="col-span-2 text-right">Invested so far</div>
-              <div className="col-span-2 text-right">Expected return</div>
+              <div className="col-span-2 text-right">Assumed return</div>
               <div className="col-span-2 text-right">Actions</div>
             </div>
             {sips.map((s, i) => (
               <div key={s.id} className={`grid grid-cols-12 gap-2 p-4 items-center border-b border-[var(--border)] ${!s.active ? "opacity-60" : ""} animate-slide`} style={{ animationDelay: `${i * 20}ms` }}>
                 <div className="col-span-4">
                   <div className="font-semibold">{s.name}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">Since {s.start_date} · {s.months_run} months</div>
+                  <div className="text-xs text-[var(--ink-soft)]">Since {showDate(s.start_date)} · {s.months_run} payment{s.months_run === 1 ? "" : "s"}</div>
                 </div>
                 <div className="col-span-2 text-right font-bold">{inr(s.monthly_amount)}</div>
                 <div className="col-span-2 text-right font-semibold">{inr(s.invested_so_far)}</div>
                 <div className="col-span-2 text-right">{s.expected_return}%</div>
                 <div className="col-span-2 flex justify-end gap-1">
-                  <button data-testid={`sip-toggle-${s.id}`} onClick={() => toggleSip(s)} className="p-2 rounded-full hover:bg-slate-100" title={s.active ? "Pause" : "Resume"}>
+                  <button data-testid={`sip-toggle-${s.id}`} onClick={() => toggleSip(s)} className="p-2 rounded-full hover:bg-slate-100" title={s.active ? "Pause" : "Resume"} aria-label={`${s.active ? "Pause" : "Resume"} ${s.name}`}>
                     {s.active ? <Pause size={16} /> : <Play size={16} color="#16A34A" />}
                   </button>
-                  <button data-testid={`sip-del-${s.id}`} onClick={() => delSip(s.id)} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E" /></button>
+                  <button data-testid={`sip-del-${s.id}`} onClick={() => delSip(s)} aria-label={`Delete ${s.name}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E" /></button>
                 </div>
               </div>
             ))}
-            {sips.length === 0 && <div className="p-6 text-[var(--ink-soft)]">No SIPs yet. Add one above to see projections.</div>}
+            {summary && sips.length === 0 && <div className="p-6 text-[var(--ink-soft)]">No SIPs yet. Add one above to see projections.</div>}
             </div>
           </div>
         </>
       )}
+
+      <div className="card p-6" data-testid="invest-learn">
+        <h2 className="text-lg font-bold">Before you invest</h2>
+        <ul className="list-disc pl-5 mt-2 space-y-1 text-sm text-[var(--ink-soft)]">
+          <li>Higher possible returns come with bigger falls. Shares and crypto can lose a large part of their value in a year.</li>
+          <li>Money you need within about three years is usually kept in safer places, such as a savings account or fixed deposit.</li>
+          <li>Spreading money across types of investment reduces the damage if one does badly.</li>
+          <li>Anyone promising guaranteed high returns is a warning sign. Check they are registered with SEBI.</li>
+        </ul>
+        <div className="flex flex-wrap gap-4 mt-3 text-sm font-semibold">
+          {[["SEBI investor education", "https://investor.sebi.gov.in/"], ["AMFI: mutual fund basics", "https://www.amfiindia.com/"]].map(([label, href]) => (
+            <a key={href} href={href} target="_blank" rel="noopener noreferrer" className="text-[var(--blue)] underline">{label} (opens a new tab)</a>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
