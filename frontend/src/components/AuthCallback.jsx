@@ -68,7 +68,7 @@ export default function AuthCallback() {
           {err && <div className="text-sm text-[var(--coral)] mt-2" role="alert" data-testid="link-error">{err}</div>}
           <button data-testid="link-submit" disabled={busy} className="pill-btn btn-primary w-full mt-4">{busy ? "Please wait…" : "Connect and log in"}</button>
           <button type="button" onClick={cancel} className="pill-btn btn-ghost w-full mt-2">Cancel</button>
-          <p className="text-xs text-[var(--ink-soft)] mt-4">Didn't create this account? Then someone else used your email address. Don't guess the password: nothing of yours is in that account.</p>
+          <p className="text-xs text-[var(--ink-soft)] mt-4">Didn't create this account? Someone else may have used your email address. Choose Cancel, and don't guess the password.</p>
         </form>
       </div>
     );
