@@ -35,13 +35,14 @@ POST /api/expenses
 | POST | `/auth/register` | Create an account (8+ character password) |
 | POST | `/auth/login` | Sign in; returns `token` |
 | POST | `/auth/logout` | Sign out on this device |
-| POST | `/auth/google/session` | Finish Google sign-in |
+| POST | `/auth/google/session` | Finish Google sign-in. 409 with `link_token` if the email has an unconnected password account |
+| POST | `/auth/google/link` | Connect Google to that account: `link_token`, `password` |
 | GET | `/auth/me` | The signed-in user, with `has_password` |
 | PATCH | `/me` | Change name, currency or notification settings |
 | POST | `/account/password` | Change password; signs out other devices; returns a new `token` |
 | POST | `/account/logout-others` | Sign out other devices; returns a new `token` |
 | GET | `/account/export` | Everything stored about the user |
-| POST | `/account/delete` | Delete the account for good (`confirm: "DELETE"`, `password`) |
+| POST | `/account/delete` | Delete the account for good (`confirm: "DELETE"`, `password`). `complete: false` means the account is closed and the last records are removed later |
 | GET | `/setup-status` | Which first steps are done |
 | POST | `/expenses/categorize` | Suggest a category |
 | POST | `/expenses` | Add a transaction |
@@ -68,9 +69,9 @@ POST /api/expenses
 | GET | `/budget-alerts` | Budgets at 80% or more |
 | GET | `/recurring` | List |
 | POST | `/recurring` | Add a bill or income |
-| PATCH | `/recurring/{rid}` | Edit or pause |
+| PATCH | `/recurring/{rid}` | Edit or pause. `debt_id` sets the debt an EMI pays; `""` removes it |
 | DELETE | `/recurring/{rid}` | Delete |
-| POST | `/recurring/{rid}/post` | Add it to transactions now |
+| POST | `/recurring/{rid}/post` | Add it to transactions now. Send `due` (the date shown) so a repeat is harmless: it returns the same transaction with `already_posted: true` |
 | POST | `/recurring/run-due` | Add everything due |
 | GET | `/investments/summary` | Totals and allocation |
 | GET | `/investments/holdings` | List |
@@ -82,12 +83,12 @@ POST /api/expenses
 | PATCH | `/investments/sips/{sid}` | Edit or pause |
 | DELETE | `/investments/sips/{sid}` | Delete |
 | GET | `/investments/projection` | Illustration using the user's assumed returns |
-| GET | `/cashflow/predict` | 30-day forecast, upcoming items, month check, notes |
+| GET | `/cashflow/predict` | 30-day forecast, notes, upcoming items (`status`: `expected`, `due_today`, `overdue`) and the month check, with `expected_income`, `overdue_income` (not counted) and `confirmed_income` (last 30 days) |
 | GET | `/rewards` | Points, catalogue, history |
 | POST | `/rewards/redeem/{reward_id}` | Spend points (no voucher is delivered yet) |
 | GET | `/lessons` | Lessons and progress |
 | POST | `/lessons/complete` | Record a finished lesson |
-| POST | `/tax/estimate` | Old and new regime tax |
+| POST | `/tax/estimate` | Old and new regime tax, with the `assumptions` behind it |
 | POST | `/coach/chat` | Ask the Coach: `session_id`, `text`, `request_id` |
 | GET | `/coach/history` | Messages in one chat |
 | GET | `/goals-autopilot` | Goals with pace and required saving |

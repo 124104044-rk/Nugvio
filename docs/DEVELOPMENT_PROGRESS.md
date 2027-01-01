@@ -1,7 +1,7 @@
 # Progress (read this first when resuming)
 
 **Branch:** `dev/autonomous-sprint`, started from `integration/security-coach` at `d25acdd`.
-**Latest commit:** run `git log -1`. The code described here was last tested at the commit before this file was added.
+**Latest code commit:** `b397be4`. The results below were measured on it. Anything after it is documentation only (check with `git log -1 -- backend frontend`).
 **Live site:** unchanged. Nothing was merged or deployed.
 
 ## Done
@@ -14,9 +14,32 @@
 | `5684f14` | The same features on screen; errors and Retry everywhere |
 | `2b457c4` | Health score fix, dark mode, phone layout, browser walk |
 | `c50a29f` | Documentation |
-| next | Landing page no longer advertises vouchers, a paid plan or a trial |
+| `6bf6b00` | Landing page no longer advertises vouchers, a paid plan or a trial |
 
-### Bugs fixed
+| `210dd42` | Independent review repairs, backend |
+| `b9c6446`, `b397be4` | Independent review repairs, website |
+
+## Independent review (Codex, of `6bf6b00`)
+
+| # | Finding | Status | Where | Proof |
+|---|---|---|---|---|
+| 1 | Google linked accounts by email | Fixed. An unconnected password account needs its password once. Nothing merged or migrated. Recovery by email is **not built** | `google_session`, `google_link`, `AuthCallback.jsx` | `test_account_safety.py`, `googleLink.test.jsx` |
+| 2 | `client_ip` trusted any sender | Fixed in code. **Render itself not verified** | `security.py`, `TRUSTED_PROXIES` | `test_security_limits.py` |
+| 3 | Cookies and mixed credentials | Fixed. Real Google and real browsers on the live domains not tested | `_set_login_cookie`, `_authenticate` | `test_account_safety.py` |
+| 4 | Deletion and export | Fixed, including unknown old collections, running requests and interruptions. Production was not looked at | "ACCOUNT DELETION" in `server.py` | `test_account_safety.py` |
+| 5 | One EMI hid every debt | Fixed: Loan A + Loan B + Loan A's EMI = ₹5,000 | `match_emis` | `test_finance.py`, `test_money_consistency.py` |
+| 6 | Overdue income counted | Fixed: overdue since November, balance ₹0 → day 1 is ₹0 | `forecast_cashflow` | same |
+| 7 | Recurring posting could lose a transaction | Fixed. Goal, debt, reward, lesson and check-in writes had the same weakness and are fixed too | `_post_cycle`, `_finish_op` | `test_money_consistency.py` |
+| 8 | Tax against official sources | Rules match, no figure changed. Assumptions are now shown. Sources and one gap: "Tax rules" in ARCHITECTURE.md | `finance.py`, `Tax.jsx` | `test_finance.py` |
+| 9 | `/insights/summary` | The route never existed in any version, no page calls it, and `test_reports/iteration_2.json` already called it a wrong assumption. The test now checks the real routes and their contents | `test_investments.py` | `test_api_contract.py` |
+| 10 | Keep existing features | All earlier tests still pass | | |
+
+Two existing tests were changed, on purpose: the address tests assumed a header could be trusted without knowing who sent it, which was
+finding 2; and the insights path above.
+
+One choice to review in 6: income due *today* still counts as expected, and is labelled "Due today".
+
+### Bugs fixed earlier
 - The forecast assumed a ₹30,000 bank balance and other made-up figures for people with no data.
 - Months changed at 5:30 am India time instead of midnight.
 - Only the newest 2,000 transactions were counted.
@@ -29,15 +52,26 @@
 
 ## Test results
 
-| Check | Result |
-|---|---|
-| Backend, including races on a real MongoDB 9.0 | 471 passed |
-| Frontend | 76 passed |
-| Production build with warnings as errors | Passed. First download 118 kB, was 248 kB |
-| Browser walk: 17 pages × desktop, dark mobile, new user; 8 flow checks | 0 problems |
-| Older live API tests, one at a time, local server | 38 passed, **1 failed**: `/insights/summary` doesn't exist. Not caused by this work |
+| Check | Command | Result |
+|---|---|---|
+| Backend, with failures and races on a real local MongoDB 9.0 | `NUGVIO_TEST_MONGO_URL=mongodb://127.0.0.1:27017 python -m pytest` | 574 passed |
+| Backend, memory only | `python -m pytest` | 556 passed, 18 skipped (the skipped ones need MongoDB) |
+| Frontend | `yarn test:ci` | 82 passed |
+| Production build, warnings as errors | `CI=true REACT_APP_BACKEND_URL=https://nugvio.onrender.com yarn build` | Passed |
+| Older live API tests, local server | see TESTING_GUIDE.md | 41 passed |
+| Browser walk, local server | `node e2e/smoke.js` | 0 problems |
+| Restart during a deletion, local server | by hand | Finished at startup |
 
-Not tested: Google sign-in, real Gemini answers, real phones, Render's proxy, real bank messages, staging. See the list at the end of TESTING_GUIDE.md.
+The new tests were also run against the old code: the ones for each finding failed there.
+
+Not tested: real Google sign-in, real Gemini answers, real phones, Render's proxy, real bank messages, staging. See the end of TESTING_GUIDE.md.
+
+## Blockers before going live
+
+1. **Staging check of the visitor address on Render** (finding 2).
+2. **Staging check of real Google sign-in**, including connecting a password account (findings 1 and 3).
+3. **A way to help people who use Google but forgot their NugVio password.** Needs an email service, or an owner who checks by hand.
+4. Comparing a few salaries with the official tax calculator.
 
 ## Not done
 
@@ -48,11 +82,13 @@ Not tested: Google sign-in, real Gemini answers, real phones, Render's proxy, re
 5. Quiz scores are sent by the browser, so points could be faked. Harmless until points have real value.
 6. The Rewards page still lists sample vouchers, with a note that none are delivered yet.
 7. Unused frontend libraries could be removed.
-8. Tax slabs came from secondary websites, not the Income Tax Department. Confirm them, and update them each year.
+8. Adding a transaction, a goal contribution or a debt payment has no retry key. If the reply is lost and the user tries again, it counts twice. Recurring posting, imports and the Coach are protected.
+9. Just after payday, the 30-day window can miss the next monthly salary by a day (1 January to 31 January) and show "may not cover". The balance forecast is right.
+10. Tax rules need a review after every Budget.
 
 ## Decisions for the owner
 - Is there an email provider you want to use, and a budget for it?
-- Build `/insights/summary`, or drop its test?
+- How should people who forgot their password, but use Google, be helped before email verification exists?
 
 ## Next action
 Set up staging and work through the checklist in [DEPLOYMENT_AND_ROLLBACK.md](DEPLOYMENT_AND_ROLLBACK.md).

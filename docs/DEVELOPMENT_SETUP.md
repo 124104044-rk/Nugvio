@@ -87,6 +87,7 @@ Open http://localhost:3000 and sign in to the demo with `demo@nugvio.in` / `Nugv
 | `GEMINI_API_KEY` | backend | for the Coach | **Secret** |
 | `GEMINI_MODEL`, `GEMINI_THINKING_LEVEL` | backend | no | Override the Coach model settings |
 | `COACH_DAILY_LIMIT`, `COACH_DEMO_DAILY_LIMIT` | backend | no | Answers per day (5 and 50) |
+| `TRUSTED_PROXIES` | backend | no | Proxies allowed to report the visitor's address. Default `private,cloudflare`, meant for Render. Also accepts networks such as `203.0.113.0/24`, or `none` |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | backend | no | The public demo account. It has no special powers |
 | `REACT_APP_BACKEND_URL` | frontend | yes | The backend address. Public, so never put a secret in a `REACT_APP_` setting |
 

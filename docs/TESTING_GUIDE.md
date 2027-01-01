@@ -28,7 +28,7 @@ CI=true REACT_APP_BACKEND_URL=https://nugvio.onrender.com yarn build
 
 ### With a real database
 ```bash
-NUGVIO_TEST_MONGO_URL=mongodb://127.0.0.1:27017 python -m pytest tests/test_features.py
+NUGVIO_TEST_MONGO_URL=mongodb://127.0.0.1:27017 python -m pytest
 ```
 Each test creates its own temporary database and deletes it.
 
@@ -38,7 +38,7 @@ Start the backend on port 8001 with a throwaway `DB_NAME`, then:
 NUGVIO_LIVE_TEST_URL=http://127.0.0.1:8001 python -m pytest -n 0 tests/test_investments.py tests/test_new_features.py tests/test_regression_polish.py
 ```
 `-n 0` matters: these tests share one demo account and disturb each other when run side by side.
-One test is **expected to fail**: it asks for `/insights/summary`, a route that isn't in the backend. Decide whether to build that route or drop the test.
+All should pass. One of them used to ask for `/insights/summary`, a route no version of the backend ever had and no page calls. It now checks `/action-center` and `/health-score`, which serve those insights. `test_api_contract.py` also checks that every address the website calls exists.
 
 ### Browser walk
 Needs Playwright, which isn't a project dependency. Once:

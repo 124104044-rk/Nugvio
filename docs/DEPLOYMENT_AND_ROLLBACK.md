@@ -20,7 +20,11 @@ Nothing in this branch is live. Going live is your decision.
 
 - [ ] Sign up, sign out, sign in. A wrong password 6 times shows "too many attempts"
 - [ ] **Visitor address:** after that lockout, sign in to the same account from another network (phone data). It should work. If everyone is locked out together, `X-Forwarded-For` is being read wrongly: don't go live
-- [ ] Google sign-in works
+- [ ] **Fake address:** send 6 wrong logins with a made-up `X-Forwarded-For` header, a different one each time. The 6th must still say "too many attempts"
+- [ ] Google sign-in works for a new email
+- [ ] Register an email with a password, then use Google with the same email. It asks for the password once, connects, and next time opens directly
+- [ ] In one browser, sign in with Google, then sign in to a *different* password account. Every page shows the second account
+- [ ] In the browser tools (F12 → Application → Cookies) both login cookies say `Secure` and `HttpOnly`
 - [ ] The Coach answers, counts down the daily limit, and "Try again" works
 - [ ] Every menu page opens on a phone and a computer, with no red errors in the browser console (F12)
 - [ ] Add income, a bill, an expense and a bank balance. The Cashflow numbers match your own sums
@@ -43,11 +47,14 @@ Nothing in this branch is live. Going live is your decision.
 - Existing logins keep working.
 - **Health scores can change.** The emergency part now counts only the emergency fund, and active SIPs count as investing.
 - The forecast starts from Net Worth. Without a bank balance it asks for one instead of assuming ₹30,000.
+- **People with a password who use Google are asked for the password once.** Those who forgot it can't connect Google until password reset exists. Decide how you will help them before going live.
+- Someone signed in to two accounts in one browser may have to log in again.
 - New passwords need 8 characters. Existing shorter ones still work.
 
 ### What changes in the database
 
-Only additions: new fields (`session_version`, `due_day`, `type` on recurring items, `import_key`) and two indexes on `expenses`.
+Only additions: new fields (`session_version`, `google_linked_at`, `deleting`, `done_ops` and `ops` on users; `due_day`, `type` and `debt_id` on recurring items; `import_key` and `cycle_key` on expenses; `ops` on goals, debts and lessons),
+a small `deleted_accounts` collection, and a few indexes on `expenses` and `users`.
 Nothing is renamed or removed. Old records work without the new fields.
 
 ## Undoing it
@@ -59,8 +66,10 @@ Nothing is renamed or removed. Old records work without the new fields.
 | Both | Website first, then backend |
 | To keep it undone | `git revert -m 1 <merge-commit>` on a new branch, then a pull request. Never force-push |
 
-The older version runs on the new data. Two effects of going back:
+The older version runs on the new data. Effects of going back:
 - **Recurring income would be treated as an expense**, because the old code doesn't know the `type` field. Pause those items first, or fix this within a day.
 - "Sign out other devices" stops having an effect.
+- **Google would again open password accounts by email alone.** Treat that as a security problem and return to the new version soon.
+- A deletion that was interrupted would leave that account usable. First run the new version until no user has a `deleting` field.
 
 Restoring a database backup loses everything entered since. Use it only if data is damaged.

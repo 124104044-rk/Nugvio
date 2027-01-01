@@ -68,6 +68,13 @@ Reading a value, changing it and writing it back loses updates when two requests
 therefore one database step: `{"$inc": {"saved_amount": 50}}`, or an update that only matches if the value is still what we read.
 See `contribute`, `redeem`, `pay_debt` and `_claim_cycle`. `test_features.py` fires 8 requests at once to prove it.
 
+### When the server stops halfway
+Some actions need several saves. Two patterns keep them correct:
+- **Same key, same result.** Posting a recurring item saves the transaction first, with a key made of the item and its due date. That key can exist once. Only then does the due date move. A retry finds the transaction and just moves the date (`_post_cycle`).
+- **A note inside the first save.** Adding to a goal changes the goal and stores a note (`ops`) in the same step. Points, history and the contribution list follow from the note, which is then removed. Leftover notes are finished when the page opens or the server starts (`_finish_op`, `_recover_ops`).
+
+`test_money_consistency.py` breaks the database at each step to prove both.
+
 ## Sign-in
 
 - **Email and password:** `/auth/login` checks the bcrypt hash and returns a token (JWT) that lasts 7 days. The browser keeps it in `localStorage` and sends it as `Authorization: Bearer …`.
@@ -96,9 +103,30 @@ because users must know who receives their data. Allowance, snapshot, saving and
 
 | Feature | Rule |
 |---|---|
-| 30-day forecast | Balance from Net Worth (Bank, Cash, Savings) + recurring income − recurring bills − minimum debt payments − average everyday spending. Unknown income or balance is shown as unknown |
+| 30-day forecast | Balance from Net Worth (Bank, Cash, Savings) + expected income − recurring bills − minimum debt payments − average everyday spending. Unknown income or balance is shown as unknown |
+| Overdue income | Due before today and not posted. Shown, never added. Later dates of the same income still count as expected. Overdue *bills* are still counted, because they are probably still owed |
+| EMIs and debts | Each recurring EMI covers only the debt it pays: the one you chose, else the same name, else a fitting name with the same amount (within 5%). If unsure, both are counted and a note says so |
 | Month check | Expected income compared with everything going out in the next 30 days |
 | Emergency target | Average essential spending (up to 3 months) × months chosen |
 | Health score | Savings 25, Spending 20, Debt 20, Emergency fund 15, Investments 10, Discipline 10. It is NugVio's own score, not a credit score |
-| Tax | FY 2025-26 and 2026-27 slabs, standard deduction, 87A rebate, marginal relief, surcharge, 4% cess. Salaried residents under 60 only |
+| Tax | See "Tax rules" below |
 | SIP illustration | The user's own assumed return, compounded monthly. Not a forecast |
+
+## Tax rules
+
+For a resident under 60 with only salary income. The page shows these assumptions under every estimate.
+
+| Rule | FY 2025-26 (1961 Act) | FY 2026-27 (2025 Act) | Official source |
+|---|---|---|---|
+| New regime slabs: nil to ₹4 lakh, then 5, 10, 15, 20, 25% per ₹4 lakh, 30% above ₹24 lakh | 115BAC(1A) | 202, "same as already enacted" | [Finance Act 2025 highlights](https://www.incometaxindia.gov.in/documents/20117/14614782/%E2%80%8BKey-Highlights-of-Finance-Act-2025.pdf/139e2679-ed0a-9470-7277-23d5d6244b9f), [Finance Bill 2026 memorandum](https://www.indiabudget.gov.in/doc/memo.pdf) |
+| Old regime: nil to ₹2.5 lakh, 5% to ₹5 lakh, 20% to ₹10 lakh, 30% above | First Schedule, unchanged | unchanged | [Salaried individuals, AY 2026-27](https://www.incometax.gov.in/iec/foportal/help/individual/return-applicable-1) |
+| Rebate: up to ₹60,000 to ₹12 lakh (new), ₹12,500 to ₹5 lakh (old). Residents only | 87A | 156 | [Section 156](https://www.incometaxindia.gov.in/w/section-156-84) |
+| Relief just above ₹12 lakh, new regime only. It ends at ₹12,70,588 | 87A | 156(2)(b) | [Budget 2026 FAQs](https://www.incometaxindia.gov.in/documents/20117/15766092/FAQs-Budget-2026.pdf/ff3d0e10-88a0-b11f-3c27-b58375974227) |
+| Standard deduction ₹75,000 (new), ₹50,000 (old) | 16(ia) | 19 | [Section 19](https://wm.incometaxindia.gov.in/w/section-19-206) |
+| Surcharge 10/15/25% above ₹50 lakh/₹1 crore/₹2 crore; 37% above ₹5 crore in the old regime only; marginal relief; 4% cess | yes | yes | [Salaried individuals](https://www.incometax.gov.in/iec/foportal/help/individual/return-applicable-1), [memorandum](https://www.indiabudget.gov.in/doc/memo.pdf) |
+| 80C limit ₹1,50,000, old regime only | 80C | 123 | [Transition FAQs](https://www.incometaxindia.gov.in/documents/81799/11848482/FAQs-on-Interplay-and-Transition.pdf/05f80c1a-073c-a5d7-fb6f-55509242be53) |
+
+How this was checked (January 2027): the development machine couldn't open these sites, so their text was read through a search limited to
+government domains. The old regime's 5/20/30% steps were confirmed only as "no change", not line by line. Before launch, compare a few
+salaries with the [official calculator](https://www.incometaxindia.gov.in/tax-calculator-old-regime-vs-new-regime).
+Not done: rounding to the nearest ₹10, and the limits on HRA and other deductions.
