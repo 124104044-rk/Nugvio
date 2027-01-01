@@ -95,7 +95,7 @@ export default function AccountSettings() {
 
         <div className="border-t border-[var(--border)] mt-5 pt-4">
           {!del.open ? (
-            <button data-testid="delete-open" onClick={() => setDel({ ...del, open: true })} className="text-sm font-semibold inline-flex items-center gap-2" style={{ color: "#BE123C" }}><Trash2 size={15} /> Delete my account</button>
+            <button data-testid="delete-open" onClick={() => setDel({ ...del, open: true })} className="text-sm font-semibold inline-flex items-center gap-2" style={{ color: "var(--coral)" }}><Trash2 size={15} /> Delete my account</button>
           ) : (
             <form onSubmit={deleteAccount} className="space-y-3" data-testid="delete-form">
               <p className="text-sm"><b>This permanently deletes your account</b>, transactions, goals, debts, investments, points and Coach chats. It can't be undone. Download your data first if you want a copy.</p>

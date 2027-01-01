@@ -982,7 +982,11 @@ async def _health_data(user: dict):
         budget_adherence = max(0, 100 - (breaches * 20))
     debt_health = 100 if total_debt == 0 else max(0, int(100 - min(100, total_debt / 5000)))
     investment_score = min(100, int(investment_spend / 100))
-    emergency_score = min(100, int(total_saved / 500))
+    # How much of the 6-month target the emergency fund covers, the same figure the Emergency Fund page
+    # shows. Savings for other goals don't count. Without spending there is no target: ₹50,000 is full marks.
+    ef = await _emergency_stats(user)
+    _require_finite(ef)
+    emergency_score = int(ef["coverage_pct"] if ef["has_data"] else min(100, ef["current"] / 500))
     discipline = min(100, user.get("streak_days", 1) * 5)
 
     # What the score is missing: it still works, but the app can say what would make it more accurate.
@@ -2947,6 +2951,7 @@ async def seed_recurring_demo():
         ("Netflix", 199, "Entertainment", "monthly", (today + timedelta(days=5)).isoformat()),
         ("Spotify Premium", 119, "Entertainment", "monthly", (today + timedelta(days=12)).isoformat()),
         ("PG Rent", 12000, "Rent", "monthly", (today + timedelta(days=2)).isoformat()),
+        ("Salary", 42000, "Salary", "monthly", (today + timedelta(days=1)).isoformat()),
         ("Groww SIP", 2500, "Investments", "monthly", (today + timedelta(days=8)).isoformat()),
         ("Airtel Postpaid", 499, "Bills", "monthly", (today + timedelta(days=18)).isoformat()),
     ]
@@ -2954,6 +2959,7 @@ async def seed_recurring_demo():
         await db.recurring.insert_one({
             "id": new_id(), "user_id": u["id"], "name": name,
             "amount": amt, "category": cat, "frequency": freq,
+            "type": "income" if cat == "Salary" else "expense", "due_day": local_day(nd).day,
             "next_due": nd, "active": True, "created_at": now_iso()
         })
 

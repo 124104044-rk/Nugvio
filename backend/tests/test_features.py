@@ -178,6 +178,17 @@ def test_active_sip_counts_toward_the_investment_score(app):
     assert app.get("/investments/sips")[0]["invested_so_far"] == 5000
 
 
+def test_emergency_score_matches_the_emergency_fund_page(app):
+    app.post("/expenses", description="Rent", amount=10000, category="Rent")       # target: 60,000
+    app.post("/goals", title="MacBook", target_amount=90000, target_date=app.day(300))
+    app.post("/goals", title="Emergency Fund", target_amount=60000, target_date=app.day(300))
+    goals = {g["title"]: g["id"] for g in app.get("/goals")}
+    app.post(f"/goals/{goals['MacBook']}/contribute", amount=60000)
+    assert app.get("/health-score")["sub_scores"]["emergency_fund"] == 0           # laptop money isn't a safety net
+    app.post(f"/goals/{goals['Emergency Fund']}/contribute", amount=15000)
+    assert app.get("/health-score")["sub_scores"]["emergency_fund"] == 25 == app.get("/emergency-fund")["coverage_pct"]
+
+
 def test_debts_that_never_clear(app):
     d = app.post("/debts", name="Card", balance=100000, apr=42, min_payment=1000)
     s = app.get("/debts/strategy")

@@ -122,7 +122,7 @@ export default function Emergency() {
               <div className="font-semibold">Top up "{d?.goal_title}"</div>
               <div className="text-sm text-[var(--ink-soft)]">Contributions count toward your fund and earn NugPoints.</div>
             </div>
-            <input data-testid="ef-contrib-input" className="input w-40" aria-label="Amount to add" type="number" min="1" placeholder={`${sym()} amount`} value={amt} onChange={(e) => setAmt(e.target.value)} />
+            <input data-testid="ef-contrib-input" className="input !w-40" aria-label="Amount to add" type="number" min="1" placeholder={`${sym()} amount`} value={amt} onChange={(e) => setAmt(e.target.value)} />
             <button data-testid="ef-contrib-btn" onClick={contribute} className="pill-btn btn-orange whitespace-nowrap">Add to fund →</button>
           </div>
         )}

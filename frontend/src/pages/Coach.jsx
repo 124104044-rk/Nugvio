@@ -122,7 +122,7 @@ export default function Coach() {
 
   return (
     <div className="space-y-6 h-[calc(100vh-4rem)] flex flex-col">
-      <div className="flex items-end justify-between shrink-0">
+      <div className="flex flex-wrap items-end justify-between gap-2 shrink-0">
         <div>
           <h1 className="text-4xl font-bold">AI Coach</h1>
           <p className="text-[var(--ink-soft)] mt-1">A smart friend, on tap. No jargon. No hype.</p>
@@ -130,7 +130,7 @@ export default function Coach() {
             To answer, your question, recent chat and a summary of your finances are sent to Google Gemini (never your email or password). Please don't type card numbers, PINs or OTPs.
           </p>
         </div>
-        <div className="chip" data-testid="coach-context-chip" style={{ background: "#EFF6FF", borderColor: "#BFDBFE" }}>
+        <div className="chip tint-blue" data-testid="coach-context-chip">
           <Sparkles size={13} color="#2563EB" /> <span className="font-semibold text-[var(--blue)]">Sees your live numbers</span>
         </div>
       </div>

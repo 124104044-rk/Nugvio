@@ -1,8 +1,9 @@
-import { cloneElement, isValidElement, useState } from "react";
+import { useState } from "react";
 import { NavLink, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { LOGO_URL } from "@/lib/api";
-import { amountsHidden, setAmountsHidden } from "@/lib/currency";
+import { setAmountsHidden } from "@/lib/currency";
+import { useAmountsHidden } from "@/lib/useAmountsHidden";
 import BudgetAlertsBell from "@/components/BudgetAlertsBell";
 import StreakCheckin from "@/components/StreakCheckin";
 import SebiDisclaimer from "@/components/SebiDisclaimer";
@@ -49,16 +50,12 @@ export default function AppShell({ children }) {
   const { user, logout } = useAuth();
   const nav = useNavigate();
   const [moreOpen, setMoreOpen] = useState(false);
-  const [hidden, setHidden] = useState(amountsHidden);
-  const toggleHidden = () => { setAmountsHidden(!hidden); setHidden(!hidden); };
+  const hidden = useAmountsHidden();
   const hideButton = (
-    <button type="button" onClick={toggleHidden} aria-pressed={hidden} aria-label="Hide amounts" title={hidden ? "Show amounts" : "Hide amounts"} className="p-2 rounded-full hover:bg-slate-100" data-testid="hide-amounts">
+    <button type="button" onClick={() => setAmountsHidden(!hidden)} aria-pressed={hidden} aria-label="Hide amounts" title={hidden ? "Show amounts" : "Hide amounts"} className="p-2 rounded-full hover:bg-slate-100" data-testid="hide-amounts">
       {hidden ? <EyeOff size={20} /> : <Eye size={20} />}
     </button>
   );
-  // A fresh copy of the page element makes React redraw it, so its amounts hide or show at once
-  // without the page losing what the user was typing.
-  const page = isValidElement(children) ? cloneElement(children) : children;
   const doLogout = async () => { await logout(); nav("/"); };
 
   return (
@@ -113,7 +110,7 @@ export default function AppShell({ children }) {
             {hideButton}
             <BudgetAlertsBell />
           </div>
-          {page}
+          {children}
           <SebiDisclaimer className="mt-10 pt-4 border-t border-[var(--border)]" />
         </main>
       </div>

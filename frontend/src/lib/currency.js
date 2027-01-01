@@ -8,7 +8,12 @@ export const sym = () => SYMBOLS[getCurrency()] || "₹";
 // "Hide amounts": for using the app on a bus or while sharing the screen.
 const HIDE_KEY = "nugvio_hide_amounts";
 export const amountsHidden = () => localStorage.getItem(HIDE_KEY) === "1";
-export const setAmountsHidden = (on) => (on ? localStorage.setItem(HIDE_KEY, "1") : localStorage.removeItem(HIDE_KEY));
+export const AMOUNTS_EVENT = "nugvio:amounts";
+export const setAmountsHidden = (on) => {
+  if (on) localStorage.setItem(HIDE_KEY, "1");
+  else localStorage.removeItem(HIDE_KEY);
+  window.dispatchEvent(new Event(AMOUNTS_EVENT));
+};
 
 // Money for display: 150000 -> "₹1,50,000", -500 -> "-₹500", missing -> "–".
 export const inr = (n) => {

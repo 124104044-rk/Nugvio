@@ -90,8 +90,8 @@ export default function Dashboard() {
         {/* Health score */}
         <div className="card p-6 col-span-12 md:col-span-5" data-testid="dash-health-score">
           <div className="text-xs text-[var(--ink-soft)]">Financial Health Score</div>
-          <div className="flex flex-wrap items-center gap-6 mt-3">
-            <div className="w-40 h-40">
+          <div className="flex items-center gap-5 mt-3">
+            <div className="w-32 h-32 lg:w-36 lg:h-36 shrink-0">
               <ResponsiveContainer>
                 <RadialBarChart innerRadius="70%" outerRadius="100%" data={[{name:'s', value: score?.overall ?? 0, fill: score?.overall>=70?'#16A34A':score?.overall>=40?'#F97316':'#F43F5E'}]} startAngle={90} endAngle={-270}>
                   <PolarAngleAxis type="number" domain={[0,100]} tick={false} />
@@ -114,8 +114,8 @@ export default function Dashboard() {
         </div>
 
         {/* NugPoints wallet */}
-        <div className="card p-6 col-span-12 md:col-span-3" style={{background:'#FFF1F2', borderColor:'#FECDD3'}} data-testid="dash-wallet">
-          <div className="flex items-center gap-2"><Trophy size={18} color="#F43F5E"/> <div className="text-sm font-semibold" style={{color:'#9F1239'}}>NugPoints Wallet</div></div>
+        <div className="card tint-coral p-6 col-span-12 md:col-span-3" data-testid="dash-wallet">
+          <div className="flex items-center gap-2"><Trophy size={18} color="#F43F5E"/> <div className="text-sm font-semibold">NugPoints Wallet</div></div>
           <div className="text-5xl font-extrabold mt-3">{user?.nug_points ?? 0}</div>
           <div className="text-xs text-[var(--ink-soft)] mt-1">Earned by saving, not spending</div>
           <Link to="/app/rewards" className="pill-btn btn-orange text-sm mt-4 inline-block" data-testid="dash-redeem">Redeem →</Link>

@@ -14,7 +14,7 @@ function Toggle({ on, onClick, tid, label }) {
     <button type="button" data-testid={tid} onClick={onClick} aria-pressed={on} aria-label={label}
       className="relative w-11 h-6 rounded-full transition-colors"
       style={{ background: on ? "var(--green)" : "var(--border)" }}>
-      <span className="absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all" style={{ left: on ? "22px" : "2px" }} />
+      <span className="absolute top-0.5 w-5 h-5 rounded-full transition-all" style={{ background: "#fff", left: on ? "22px" : "2px" }} />
     </button>
   );
 }
@@ -101,7 +101,7 @@ export default function Settings() {
         </div>
         <div className="mt-5">
           <label htmlFor="settings-currency" className="text-xs font-semibold text-[var(--ink-soft)]">Currency</label>
-          <select id="settings-currency" data-testid="settings-currency" className="input mt-1 max-w-[200px]" value={currency} onChange={(e) => saveCurrency(e.target.value)}>
+          <select id="settings-currency" data-testid="settings-currency" className="input mt-1 max-w-[200px] block" value={currency} onChange={(e) => saveCurrency(e.target.value)}>
             {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
           <div className="text-xs text-[var(--ink-soft)] mt-1">Changes the currency symbol shown across the app. Amounts are not converted.</div>

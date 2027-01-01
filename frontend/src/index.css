@@ -99,6 +99,9 @@ h1, h2, h3, h4, h5 {
 .nudge-green  { border-left: 4px solid var(--green);  background: #F0FDF4; }
 .nudge-blue   { border-left: 4px solid var(--blue);   background: #EFF6FF; }
 
+.tint-coral { background: #FFF1F2; border-color: #FECDD3; }
+.tint-blue  { background: #EFF6FF; border-color: #BFDBFE; }
+
 /* scrollbar */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 8px; }
@@ -140,6 +143,9 @@ h1, h2, h3, h4, h5 {
 [data-theme="dark"] .nudge-red    { background: rgba(244,63,94,0.10); }
 [data-theme="dark"] .nudge-green  { background: rgba(22,163,74,0.10); }
 [data-theme="dark"] .nudge-blue   { background: rgba(37,99,235,0.10); }
+[data-theme="dark"] .tint-coral { background: rgba(244,63,94,0.10); border-color: rgba(244,63,94,0.30); }
+[data-theme="dark"] .tint-blue  { background: rgba(37,99,235,0.10); border-color: rgba(37,99,235,0.35); }
+[data-theme="dark"] input[type="date"] { color-scheme: dark; }
 [data-theme="dark"] .bg-white { background-color: var(--surface); }
 [data-theme="dark"] .bg-slate-50 { background-color: #0F1828; }
 [data-theme="dark"] .bg-slate-100 { background-color: #1E293B; }
@@ -152,6 +158,12 @@ h1, h2, h3, h4, h5 {
 }
 [data-theme="dark"] ::-webkit-scrollbar-thumb { background: #334155; }
 [data-theme="dark"] .gauge-ring { background: conic-gradient(var(--green) calc(var(--pct)*1%), #24324A 0); }
+
+/* People who ask their device for less movement */
+@media (prefers-reduced-motion: reduce) {
+  .animate-slide, .pill-btn { animation: none; transition: none; }
+  .pill-btn:hover { transform: none; }
+}
 
 /* ---------- Mobile polish ---------- */
 @media (max-width: 767px) {

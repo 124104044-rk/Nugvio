@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, useEffect, useState } from "react";
 import "@/App.css";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { ThemeProvider } from "@/lib/theme";
 import { Toaster } from "sonner";
 import AuthCallback from "@/components/AuthCallback";
-import ErrorBoundary from "@/components/ErrorBoundary";
+import Page from "@/components/Page";
 
 import Landing from "@/pages/Landing";
 import AuthPage from "@/pages/Auth";
@@ -47,16 +47,6 @@ function StartupLoading() {
   );
 }
 
-// key={pathname} in Protected gives every page a fresh error boundary, so one broken page
-// doesn't stop the others from opening.
-function Page({ children }) {
-  return (
-    <ErrorBoundary>
-      <Suspense fallback={<p className="text-sm text-[var(--ink-soft)]" role="status">Loading…</p>}>{children}</Suspense>
-    </ErrorBoundary>
-  );
-}
-
 function Protected({ children }) {
   const { pathname } = useLocation();
   const { user, authError, refresh } = useAuth();
@@ -75,6 +65,7 @@ function Protected({ children }) {
   if (user === false) return <Navigate to="/" replace />;
   return (
     <AppShell>
+      {/* key: a fresh start for each page, so one broken page doesn't stop the others from opening */}
       <Page key={pathname}>{children}</Page>
     </AppShell>
   );

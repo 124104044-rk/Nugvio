@@ -183,7 +183,7 @@ export default function Expenses() {
         <div className="flex flex-col md:flex-row gap-2 md:items-center">
           <div className="relative flex-1">
             <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--ink-soft)]" />
-            <input aria-label="Search transactions" data-testid="tx-search" className="input pl-9" placeholder="Search transactions…" value={q} onChange={e=>onSearch(e.target.value)} />
+            <input aria-label="Search transactions" data-testid="tx-search" className="input !pl-9" placeholder="Search transactions…" value={q} onChange={e=>onSearch(e.target.value)} />
           </div>
           <div className="flex gap-1">
             {["all","expense","income"].map(t => (

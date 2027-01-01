@@ -80,13 +80,13 @@ export default function ActionCenter() {
             <p className="text-xs text-[var(--ink-soft)] mt-2">This is NugVio's own learning score. It is not a credit score.</p>
           </div>
 
-          {breakdown && <div className="card p-6" style={{ background: "#EFF6FF", borderColor: "#BFDBFE" }} data-testid="score-target-card">
+          {breakdown && <div className="card tint-blue p-6" data-testid="score-target-card">
             <div className="flex items-center gap-2 font-semibold"><Sparkles size={16} color="#2563EB" /> Get to {breakdown?.target ?? 80}</div>
             <p className="text-sm text-[var(--ink-soft)] mt-1">Complete these {breakdown?.actions?.length ?? 3} actions to raise your score:</p>
             <div className="mt-3 space-y-2">
               {(breakdown?.actions ?? []).map((a, i) => (
                 <div key={i} className="card p-3 bg-white" data-testid={`score-action-${i}`}>
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="text-sm font-semibold">{moneyText(a.title)}</div>
                       <div className="text-xs text-[var(--ink-soft)] mt-0.5">{moneyText(a.message)}</div>

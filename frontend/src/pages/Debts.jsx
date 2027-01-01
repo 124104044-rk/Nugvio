@@ -126,7 +126,7 @@ export default function Debts() {
                   {[500, 1000, 2000].map(a => (
                     <button key={a} data-testid={`debt-quick-${a}-${d.id}`} onClick={()=>quickPay(d, a)} className="pill-btn btn-ghost text-xs px-3 py-1">+{inr(a)}</button>
                   ))}
-                  <input data-testid={`debt-pay-input-${d.id}`} className="input text-xs w-24 py-1" aria-label={`Payment on ${d.name}`} type="number" min="1" placeholder={`${sym()} custom`}
+                  <input data-testid={`debt-pay-input-${d.id}`} className="input text-xs !w-28 !py-1.5" aria-label={`Payment on ${d.name}`} type="number" min="1" placeholder={`${sym()} custom`}
                     value={payAmt[d.id] || ""} onChange={e=>setPayAmt({...payAmt, [d.id]: e.target.value})}/>
                   <button data-testid={`debt-pay-btn-${d.id}`} onClick={()=>quickPay(d, payAmt[d.id])} className="pill-btn btn-orange text-xs px-3 py-1">Record</button>
                 </div>
@@ -150,7 +150,7 @@ export default function Debts() {
               At these payments your debts would never be cleared, because interest grows as fast as you pay. Move the slider below to see how much extra it takes, and ask your lender about lower-interest options.
             </div>
           )}
-          <div className="grid grid-cols-3 gap-2 mb-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-3">
             <div className="card p-3">
               <div className="text-xs text-[var(--ink-soft)]">Payoff time</div>
               <div className="text-2xl font-bold">{strategy?.months ?? '–'}{strategy?.months != null && <span className="text-sm font-normal"> mo</span>}</div>
@@ -159,7 +159,7 @@ export default function Debts() {
               <div className="text-xs text-[var(--ink-soft)]">Total interest</div>
               <div className="text-2xl font-bold" style={{color:'#F43F5E'}}>{inr(strategy?.total_interest)}</div>
             </div>
-            <div className="card p-3">
+            <div className="card p-3 col-span-2 sm:col-span-1">
               <div className="text-xs text-[var(--ink-soft)]">Order</div>
               <div className="text-xs mt-1">{(strategy?.order || []).join(' → ') || '–'}</div>
             </div>

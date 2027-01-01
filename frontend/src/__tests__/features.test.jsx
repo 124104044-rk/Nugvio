@@ -32,6 +32,7 @@ const Emergency = require("@/pages/Emergency").default;
 const Learn = require("@/pages/Learn").default;
 const Settings = require("@/pages/Settings").default;
 const SetupCard = require("@/components/SetupCard").default;
+const Page = require("@/components/Page").default;
 const AppShell = require("@/components/AppShell").default;
 
 let container, root;
@@ -72,11 +73,19 @@ test("hidden amounts are also hidden inside sentences from the server", () => {
   expect(moneyText("Save ₹1,200")).toBe("Save ₹1,200");
 });
 
+test("a page that crashes shows a message instead of a blank screen", async () => {
+  const quiet = jest.spyOn(console, "error").mockImplementation(() => {});
+  const Broken = () => { throw new Error("boom"); };
+  await render(<Page><Broken /></Page>);
+  expect($("page-error")).not.toBeNull();
+  quiet.mockRestore();
+});
+
 test("the eye button hides amounts on the open page without reloading it", async () => {
   api.get.mockImplementation(() => new Promise(() => {}));
   let mounts = 0;
   const Body = () => { React.useEffect(() => { mounts++; }, []); return <p>Balance {inr(4200)}</p>; };
-  await render(<AppShell><Body /></AppShell>);
+  await render(<AppShell><Page><Body /></Page></AppShell>);
   expect(text()).toContain("Balance ₹4,200");
   await click($("hide-amounts"));
   expect(text()).toContain("Balance ₹••••");
