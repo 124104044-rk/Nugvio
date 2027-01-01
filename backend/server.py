@@ -17,17 +17,21 @@ import bcrypt
 import jwt as pyjwt
 import httpx
 
-from typing import List, Optional, Literal
-from datetime import datetime, timezone, timedelta
+from typing import Annotated, List, Optional, Literal
+from datetime import date, datetime, timezone, timedelta
 
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
-from pydantic import BaseModel, Field, EmailStr, ConfigDict, field_validator
+from pydantic import AfterValidator, BaseModel, Field, EmailStr, ConfigDict, field_validator
 
+from finance import (IST, categorize as rule_categorize, check_date, forecast_cashflow, local_day, next_due,
+                     simulate_debts as _simulate_debts, sip_instalments, tax_new_regime, tax_old_regime, TAX_YEAR_LABEL)
+from txn_import import MAX_MESSAGES, MAX_TEXT, parse_messages
 from security import (LOGIN_PASSWORD_MAX, PASSWORD_MIN, LoginLimiter, SecurityHeadersMiddleware,
                       check_new_password, client_ip, password_bytes)
 
@@ -117,6 +121,37 @@ def now_utc() -> datetime:
 def now_iso() -> str:
     return now_utc().isoformat()
 
+def today_ist() -> date:
+    """Today's date in India. Months, streaks and due dates follow the user's calendar, not UTC
+    (which is 5½ hours behind, so just after midnight it is still "yesterday")."""
+    return now_utc().astimezone(IST).date()
+
+def month_keys() -> tuple:
+    """("2027-01", "2026-12"): this month and last month in India."""
+    today = today_ist()
+    return today.strftime("%Y-%m"), (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+
+def month_of(row: dict) -> str:
+    day = local_day(row.get("date"))
+    return day.strftime("%Y-%m") if day else ""
+
+async def load_transactions(uid: str, since: date, income: bool = False) -> list:
+    """The user's transactions dated `since` or later, each with its India date as "day".
+    Asking the database for only the needed dates means a long history is never cut off at an
+    arbitrary 2,000 rows (which could drop the newest ones)."""
+    query = {"user_id": uid, "date": {"$gte": (since - timedelta(days=1)).isoformat()}}
+    if not income:
+        query["type"] = {"$ne": "income"}
+    rows = []
+    async for e in db.expenses.find(query, {"_id": 0}):
+        day = local_day(e.get("date"))
+        if day and day >= since:
+            rows.append({**e, "day": day})
+    return rows
+
+def month_start() -> date:
+    return today_ist().replace(day=1)
+
 def new_id() -> str:
     return str(uuid.uuid4())
 
@@ -132,10 +167,13 @@ def verify_pw(p: str, h: Optional[str]) -> bool:
     except Exception:
         return False
 
-def make_token(user_id: str, email: str) -> str:
+def make_token(user_id: str, email: str, session_version: int = 0) -> str:
     payload = {
         "sub": user_id,
         "email": email,
+        # "Sign out everywhere" raises the user's session_version, which makes older tokens invalid.
+        # Tokens and users from before this existed have none, which counts as 0.
+        "sv": session_version,
         "exp": now_utc() + timedelta(minutes=ACCESS_TTL_MIN),
         "iat": now_utc(),
     }
@@ -165,9 +203,28 @@ async def _user_from_token(token: str):
         u = await _session_user(token)
         return (u, None) if u else (None, "Invalid token")
     user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
-    return (user, None) if user else (None, "User not found")
+    if not user:
+        return None, "User not found"
+    if payload.get("sv", 0) != user.get("session_version", 0):
+        return None, "You were signed out. Please log in again."
+    return user, None
+
+def allowed_origins() -> list:
+    # Strip whitespace so "a.com , b.com" in the env var still matches exactly.
+    return [o.strip() for o in os.environ.get("CORS_ORIGINS", "*").split(",") if o.strip()]
+
+def _block_cross_site(request: Request) -> None:
+    """Browsers attach cookies even when another website sends the request (CSRF). Refuse changes
+    that rely on cookies alone and come from a site we don't know. Requests with an Authorization
+    header are safe: another site can't read or send our token."""
+    if request.method in ("GET", "HEAD", "OPTIONS") or request.headers.get("Authorization"):
+        return
+    origin, allowed = request.headers.get("origin"), allowed_origins()
+    if origin and "*" not in allowed and origin not in allowed:
+        raise HTTPException(403, "This request came from an unknown website and was blocked.")
 
 async def get_current_user(request: Request) -> dict:
+    _block_cross_site(request)
     st = request.cookies.get("session_token")
     if st:
         u = await _session_user(st)
@@ -221,18 +278,31 @@ class LoginIn(BaseModel):
     email: EmailStr
     password: str = Field(max_length=LOGIN_PASSWORD_MAX)   # no minimum: older accounts keep working
 
+def _clean_text(v):
+    if v is None:
+        return v
+    v = " ".join(v.split())
+    if not v:
+        raise ValueError("This can't be blank")
+    return v
+
+# Reusable field types: trimmed text of a sensible length, and a real calendar date.
+Name = Annotated[str, Field(max_length=200), AfterValidator(_clean_text)]
+Category = Annotated[str, Field(max_length=40), AfterValidator(_clean_text)]
+IsoDate = Annotated[str, Field(max_length=40), AfterValidator(check_date)]
+
 class ExpenseIn(FiniteModel):
-    description: str
+    description: Name
     amount: float = Field(gt=0, le=MAX_RUPEES)
-    category: Optional[str] = None
-    date: Optional[str] = None  # ISO date
+    category: Optional[Category] = None
+    date: Optional[IsoDate] = None
     type: Literal["expense", "income"] = "expense"
 
 class ExpenseUpdate(FiniteModel):
-    description: Optional[str] = None
+    description: Optional[Name] = None
     amount: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
-    category: Optional[str] = None
-    date: Optional[str] = None
+    category: Optional[Category] = None
+    date: Optional[IsoDate] = None
     type: Optional[Literal["expense", "income"]] = None
 
 class MeUpdate(BaseModel):
@@ -249,13 +319,13 @@ class MeUpdate(BaseModel):
         return v
 
 class BudgetIn(FiniteModel):
-    category: str
+    category: Category
     monthly_limit: float = Field(gt=0, le=MAX_RUPEES)
 
 class GoalIn(FiniteModel):
-    title: str
+    title: Name
     target_amount: float = Field(gt=0, le=MAX_RUPEES)
-    target_date: str  # YYYY-MM-DD
+    target_date: IsoDate
     icon: Optional[str] = "target"
     saved_amount: Optional[float] = Field(default=0.0, ge=0, le=MAX_RUPEES)
 
@@ -263,7 +333,7 @@ class GoalContribute(FiniteModel):
     amount: float = Field(gt=0, le=MAX_RUPEES)
 
 class DebtIn(FiniteModel):
-    name: str
+    name: Name
     balance: float = Field(gt=0, le=MAX_RUPEES)
     apr: float = Field(ge=0, le=MAX_APR_PCT)  # annual %
     min_payment: float = Field(gt=0, le=MAX_RUPEES)
@@ -299,24 +369,35 @@ class TaxIn(FiniteModel):
     other_deductions: float = Field(default=0, ge=0, le=MAX_RUPEES)
 
 class CategorizeIn(FiniteModel):
-    description: str
+    description: str = Field(max_length=200)
     amount: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)  # accepted but unused
 
+def _check_due(v):
+    if v is None:
+        return v
+    # Overdue items are posted once per missed cycle, so a date years back would create thousands.
+    if local_day(check_date(v)) < today_ist() - timedelta(days=366):
+        raise ValueError("Next due date can't be more than a year ago")
+    return local_day(v).isoformat()
+
+DueDate = Annotated[str, Field(max_length=40), AfterValidator(_check_due)]
+
 class RecurringIn(FiniteModel):
-    name: str
+    name: Name
     amount: float = Field(gt=0, le=MAX_RUPEES)
-    category: str
+    category: Category
     frequency: Literal["daily", "weekly", "monthly"]
-    next_due: str  # YYYY-MM-DD
+    next_due: DueDate
     active: bool = True
+    type: Literal["expense", "income"] = "expense"   # income = salary, stipend, allowance...
 
 class RecurringUpdate(FiniteModel):
     active: Optional[bool] = None
     amount: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
-    next_due: Optional[str] = None
+    next_due: Optional[DueDate] = None
 
 class HoldingIn(FiniteModel):
-    name: str
+    name: Name
     kind: Literal["MF", "Stock", "Gold", "FD", "Bond", "Crypto"]
     units: float = Field(gt=0, le=MAX_UNITS)
     avg_price: float = Field(gt=0, le=MAX_RUPEES)  # per unit
@@ -327,9 +408,9 @@ class HoldingUpdate(FiniteModel):
     units: Optional[float] = Field(default=None, gt=0, le=MAX_UNITS)
 
 class SIPIn(FiniteModel):
-    name: str
+    name: Name
     monthly_amount: float = Field(gt=0, le=MAX_RUPEES)
-    start_date: str  # YYYY-MM-DD
+    start_date: IsoDate
     expected_return: float = Field(ge=0, le=MAX_RETURN_PCT)  # percent
 
 class SIPUpdate(FiniteModel):
@@ -338,19 +419,17 @@ class SIPUpdate(FiniteModel):
     active: Optional[bool] = None
 
 class AssetIn(FiniteModel):
-    name: str
+    name: Name
     kind: Literal["Bank", "Savings", "Cash", "Other"]
     value: float = Field(ge=0, le=MAX_RUPEES)
 
 class AssetUpdate(FiniteModel):
-    name: Optional[str] = None
+    name: Optional[Name] = None
     value: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)
 
 class GoalAutopilotIn(FiniteModel):
     monthly_commit: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)
     linked_sip_id: Optional[str] = None
-
-CATEGORIES = ["Food", "Travel", "Shopping", "Bills", "Healthcare", "Entertainment", "Rent", "Investments", "Other"]
 
 # ------------------ AUTH ------------------
 @api.post("/auth/register")
@@ -402,7 +481,7 @@ async def login(body: LoginIn, request: Request, response: Response):
         # Same answer for unknown email, wrong password and Google-only accounts.
         raise HTTPException(401, "Invalid credentials")
     login_limiter.succeed(email, ip, attempt)
-    token = make_token(u["id"], email)
+    token = make_token(u["id"], email, u.get("session_version", 0))
     response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=ACCESS_TTL_MIN * 60, path="/")
     return {"id": u["id"], "email": u["email"], "name": u["name"], "nug_points": u.get("nug_points", 0), "token": token}
 
@@ -479,32 +558,112 @@ async def update_me(body: MeUpdate, user: dict = Depends(get_current_user)):
         await db.users.update_one({"id": user["id"]}, {"$set": updates})
     return await db.users.find_one({"id": user["id"]}, {"_id": 0, "password_hash": 0})
 
+# ------------------ ACCOUNT: password, sessions, export, deletion ------------------
+# Every collection that holds a user's records. Add new ones here so export and deletion stay complete.
+USER_COLLECTIONS = ["expenses", "budgets", "goals", "contributions", "debts", "debt_payments", "recurring",
+                    "holdings", "sips", "assets", "coach_messages", "lesson_progress", "nug_events",
+                    "health_snapshots"]
+
+def is_demo(user: dict) -> bool:
+    return (user.get("email") or "").lower() == os.environ.get("ADMIN_EMAIL", "demo@nugvio.in").lower()
+
+def _not_for_demo(user: dict) -> None:
+    if is_demo(user):
+        raise HTTPException(403, "The shared demo account can't do this. Create your own free account to try it.")
+
+async def _confirm_password(user: dict, password: str, request: Request) -> None:
+    """Re-check the password before a sensitive change, with the same guess limit as login."""
+    ip = client_ip(request.headers.get("x-forwarded-for", ""), request.client.host if request.client else None)
+    wait = login_limiter.retry_after(user["email"], ip)
+    if wait:
+        raise _too_many_logins(wait)
+    attempt = login_limiter.begin(user["email"], ip)
+    u = await db.users.find_one({"id": user["id"]}, {"password_hash": 1})
+    if not await asyncio.to_thread(verify_pw, password, (u or {}).get("password_hash")):
+        raise HTTPException(400, "Your current password isn't right")
+    login_limiter.succeed(user["email"], ip, attempt)
+
+async def _end_other_sessions(user: dict, request: Request, response: Response, extra: Optional[dict] = None) -> dict:
+    """Invalidate every token and Google session except the one making this request."""
+    u = await db.users.find_one_and_update({"id": user["id"]}, {"$inc": {"session_version": 1}, **({"$set": extra} if extra else {})},
+                                           return_document=ReturnDocument.AFTER)
+    current = request.cookies.get("session_token")
+    await db.user_sessions.delete_many({"user_id": user["id"], "session_token": {"$ne": current}})
+    token = make_token(user["id"], user["email"], u["session_version"])
+    response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=ACCESS_TTL_MIN * 60, path="/")
+    return {"ok": True, "token": token}
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(max_length=LOGIN_PASSWORD_MAX)
+    new_password: str = Field(min_length=PASSWORD_MIN)
+
+    @field_validator("new_password")
+    @classmethod
+    def _rules(cls, v):
+        return check_new_password(v)
+
+@api.post("/account/password")
+async def change_password(body: PasswordChangeIn, request: Request, response: Response, user: dict = Depends(get_current_user)):
+    _not_for_demo(user)
+    if not await db.users.find_one({"id": user["id"], "password_hash": {"$exists": True}}, {"_id": 1}):
+        raise HTTPException(400, "You sign in with Google, so there is no NugVio password to change.")
+    await _confirm_password(user, body.current_password, request)
+    new_hash = await asyncio.to_thread(hash_pw, body.new_password)
+    return await _end_other_sessions(user, request, response, {"password_hash": new_hash})
+
+@api.post("/account/logout-others")
+async def logout_others(request: Request, response: Response, user: dict = Depends(get_current_user)):
+    _not_for_demo(user)   # it would sign out everyone else trying the demo
+    return await _end_other_sessions(user, request, response)
+
+@api.get("/account/export")
+async def export_account(user: dict = Depends(get_current_user)):
+    """Everything NugVio stores about this user. Password hash and session tokens are left out."""
+    data = {name: await db[name].find({"user_id": user["id"]}, {"_id": 0, "user_id": 0}).to_list(None)
+            for name in USER_COLLECTIONS}
+    profile = {k: v for k, v in user.items() if k not in ("password_hash", "session_version")}
+    _require_finite(data, profile)
+    return {"app": "NugVio", "exported_at": now_iso(), "profile": profile, "data": data}
+
+class DeleteAccountIn(BaseModel):
+    confirm: Literal["DELETE"]
+    password: str = Field(default="", max_length=LOGIN_PASSWORD_MAX)
+
+@api.post("/account/delete")
+async def delete_account(body: DeleteAccountIn, request: Request, response: Response, user: dict = Depends(get_current_user)):
+    """Permanently delete this user's records, sessions and login."""
+    _not_for_demo(user)
+    if await db.users.find_one({"id": user["id"], "password_hash": {"$exists": True}}, {"_id": 1}):
+        await _confirm_password(user, body.password, request)
+    # The user record goes last: if something fails midway they can still log in and try again.
+    for name in USER_COLLECTIONS + ["user_sessions"]:
+        await db[name].delete_many({"user_id": user["id"]})
+    await db.users.delete_one({"id": user["id"]})
+    response.delete_cookie("access_token", path="/")
+    response.delete_cookie("session_token", path="/", secure=True, samesite="none")
+    return {"ok": True}
+
+@api.get("/setup-status")
+async def setup_status(user: dict = Depends(get_current_user)):
+    """Which first steps a new user has done, for the "Get set up" card on the Dashboard."""
+    async def has(coll, **q):
+        return await db[coll].find_one({"user_id": user["id"], **q}, {"_id": 1}) is not None
+    steps = [
+        {"key": "balance", "done": await has("assets", kind={"$in": ["Bank", "Cash", "Savings"]})},
+        {"key": "income", "done": await has("recurring", type="income") or await has("expenses", type="income")},
+        {"key": "expense", "done": await has("expenses", type={"$ne": "income"})},
+        {"key": "budget", "done": await has("budgets")},
+        {"key": "goal", "done": await has("goals")},
+    ]
+    return {"steps": steps, "done": sum(x["done"] for x in steps), "total": len(steps)}
+
 # ------------------ EXPENSES ------------------
-KEYWORD_MAP = {
-    "Food": ["zomato", "swiggy", "restaurant", "cafe", "coffee", "food", "dominos", "pizza", "meal", "lunch", "dinner", "breakfast", "starbucks", "mcdonald", "kfc", "chai", "biryani"],
-    "Travel": ["uber", "ola", "rapido", "flight", "irctc", "train", "bus", "petrol", "fuel", "metro", "auto", "taxi", "indigo", "airasia", "makemytrip"],
-    "Shopping": ["amazon", "flipkart", "myntra", "ajio", "nykaa", "meesho", "shirt", "clothes", "shopping", "shoes", "dress"],
-    "Bills": ["electricity", "water", "gas", "airtel", "jio", "vi ", "vodafone", "bill", "recharge", "wifi", "broadband", "dth"],
-    "Healthcare": ["pharmacy", "doctor", "hospital", "medicine", "medical", "apollo", "1mg", "pharmeasy", "clinic", "checkup"],
-    "Entertainment": ["netflix", "prime", "hotstar", "spotify", "youtube", "movie", "bookmyshow", "pvr", "inox", "game", "concert"],
-    "Rent": ["rent", "landlord", "pg fee", "hostel"],
-    "Investments": ["mutual fund", "sip", "stock", "zerodha", "groww", "kuvera", "invest", "fd ", "rd ", "bond", "gold"],
-}
-
-def rule_categorize(desc: str) -> Optional[str]:
-    d = desc.lower()
-    for cat, kws in KEYWORD_MAP.items():
-        for kw in kws:
-            if kw in d:
-                return cat
-    return None
-
 async def ai_categorize(desc: str) -> str:
-    hit = rule_categorize(desc)
-    if hit:
-        return hit
-  
-    return "Other"
+    return rule_categorize(desc) or "Other"
+
+def now_local_iso() -> str:
+    """Now, written in India time, so the first 10 characters are the user's own date."""
+    return now_utc().astimezone(IST).isoformat()
 
 @api.post("/expenses/categorize")
 async def categorize(body: CategorizeIn, user: dict = Depends(get_current_user)):
@@ -520,11 +679,11 @@ async def add_expense(body: ExpenseIn, user: dict = Depends(get_current_user)):
     doc = {
         "id": new_id(),
         "user_id": user["id"],
-        "description": body.description.strip(),
+        "description": body.description,
         "amount": float(body.amount),
         "category": cat,
         "type": body.type,
-        "date": body.date or now_iso(),
+        "date": body.date or now_local_iso(),
         "created_at": now_iso(),
     }
     await db.expenses.insert_one(doc)
@@ -561,11 +720,11 @@ async def update_expense(eid: str, body: ExpenseUpdate, user: dict = Depends(get
     if not e:
         raise HTTPException(404, "Transaction not found")
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    if "description" in updates:
-        updates["description"] = updates["description"].strip()
+    if updates.get("type") == "expense" and e.get("type") == "income" and "category" not in updates:
+        updates["category"] = rule_categorize(updates.get("description") or e.get("description") or "") or "Other"
     if updates:
-        await db.expenses.update_one({"id": eid}, {"$set": updates})
-    doc = await db.expenses.find_one({"id": eid}, {"_id": 0})
+        await db.expenses.update_one({"id": eid, "user_id": user["id"]}, {"$set": updates})
+    doc = await db.expenses.find_one({"id": eid, "user_id": user["id"]}, {"_id": 0})
     return doc
 
 @api.delete("/expenses/{eid}")
@@ -573,16 +732,66 @@ async def del_expense(eid: str, user: dict = Depends(get_current_user)):
     r = await db.expenses.delete_one({"id": eid, "user_id": user["id"]})
     return {"deleted": r.deleted_count}
 
+# ---------- import from pasted bank messages ----------
+class ImportTextIn(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_TEXT)
+
+class ImportItem(ExpenseIn):
+    date: IsoDate
+    # Bank reference number, or an id made by /parse. The same key is never saved twice.
+    import_key: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
+
+class ImportIn(BaseModel):
+    items: List[ImportItem] = Field(min_length=1, max_length=MAX_MESSAGES)
+
+@api.post("/expenses/import/parse")
+async def import_parse(body: ImportTextIn, user: dict = Depends(get_current_user)):
+    """Read pasted messages into suggestions. Saves nothing and never stores or logs the text."""
+    out = parse_messages(body.text, today_ist())
+    items = out["items"]
+    if items:
+        since = min(local_day(i["date"]) for i in items)
+        rows = await load_transactions(user["id"], since, income=True)
+        refs = {r["import_key"] async for r in db.expenses.find(
+            {"user_id": user["id"], "import_key": {"$in": [i["ref"] for i in items if i["ref"]]}}, {"import_key": 1})}
+        same = {(r["day"].isoformat(), "income" if r.get("type") == "income" else "expense", r["amount"]) for r in rows}
+        for i in items:
+            # exact: this bank reference is already saved. possible: same day, direction and amount.
+            i["duplicate"] = ("exact" if i["ref"] in refs else
+                              "possible" if (i["date"], i["type"], i["amount"]) in same else None)
+            i["import_key"] = i.pop("ref") or new_id()
+            if i["duplicate"] is None:
+                refs.add(i["import_key"])
+                same.add((i["date"], i["type"], i["amount"]))
+    return out
+
+@api.post("/expenses/import")
+async def import_save(body: ImportIn, user: dict = Depends(get_current_user)):
+    saved = 0
+    for i in body.items:
+        try:
+            r = await db.expenses.update_one(
+                {"user_id": user["id"], "import_key": i.import_key},
+                {"$setOnInsert": {
+                    "id": new_id(), "description": i.description, "amount": float(i.amount),
+                    "category": i.category or ("Income" if i.type == "income" else await ai_categorize(i.description)),
+                    "type": i.type, "date": i.date, "source": "import", "created_at": now_iso()}},
+                upsert=True)
+            saved += 1 if r.upserted_id is not None else 0
+        except DuplicateKeyError:
+            pass    # the same import arrived twice at once: the other request saved it
+    return {"saved": saved, "skipped_duplicates": len(body.items) - saved}
+
 # ------------------ BUDGETS ------------------
 @api.get("/budgets")
 async def list_budgets(user: dict = Depends(get_current_user)):
     rows = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
     # compute spend for current month
-    ym = now_utc().strftime("%Y-%m")
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
+    ym, _ = month_keys()
+    exps = await load_transactions(user["id"], month_start())
     spent_by = {}
     for e in exps:
-        if str(e.get("date", ""))[:7] == ym:
+        if month_of(e) == ym:
             spent_by[e["category"]] = spent_by.get(e["category"], 0) + e["amount"]
     for b in rows:
         b["spent"] = round(spent_by.get(b["category"], 0), 2)
@@ -613,7 +822,7 @@ async def add_goal(body: GoalIn, user: dict = Depends(get_current_user)):
     doc = {
         "id": new_id(),
         "user_id": user["id"],
-        "title": body.title.strip(),
+        "title": body.title,
         "target_amount": float(body.target_amount),
         "saved_amount": float(body.saved_amount or 0),
         "target_date": body.target_date,
@@ -629,8 +838,12 @@ async def contribute(gid: str, body: GoalContribute, user: dict = Depends(get_cu
     g = await db.goals.find_one({"id": gid, "user_id": user["id"]})
     if not g:
         raise HTTPException(404, "Goal not found")
-    new_saved = g.get("saved_amount", 0) + body.amount
-    await db.goals.update_one({"id": gid}, {"$set": {"saved_amount": new_saved}})
+    # $inc adds inside the database, so two contributions at once are both kept.
+    g = await db.goals.find_one_and_update({"id": gid, "user_id": user["id"]}, {"$inc": {"saved_amount": body.amount}},
+                                           return_document=ReturnDocument.AFTER)
+    if not g:
+        raise HTTPException(404, "Goal not found")
+    new_saved = round(g["saved_amount"], 2)
     # reward NugPoints for saving
     pts = int(body.amount // 100)
     if pts > 0:
@@ -667,50 +880,6 @@ async def del_debt(did: str, user: dict = Depends(get_current_user)):
     await db.debts.delete_one({"id": did, "user_id": user["id"]})
     return {"ok": True}
 
-def _simulate_debts(debts: list, method: str = "avalanche", extra_payment: float = 0.0):
-    debts = [d for d in debts if d["balance"] > 0]
-    if not debts:
-        return {"method": method, "months": 0, "total_interest": 0, "order": [], "schedule": []}
-    working = [dict(d) for d in debts]
-    for d in working:
-        d["balance"] = float(d["balance"])
-    if method == "snowball":
-        working.sort(key=lambda x: x["balance"])
-    else:
-        working.sort(key=lambda x: -x["apr"])
-    total_min = sum(d["min_payment"] for d in working)
-    monthly_pool = total_min + max(0.0, extra_payment)
-    months = 0
-    total_interest = 0.0
-    schedule = []
-    while any(d["balance"] > 0 for d in working) and months < 600:
-        months += 1
-        for d in working:
-            if d["balance"] > 0:
-                interest = d["balance"] * (d["apr"] / 100 / 12)
-                d["balance"] += interest
-                total_interest += interest
-        remaining = monthly_pool
-        for d in working:
-            if d["balance"] > 0:
-                pay = min(d["min_payment"], d["balance"])
-                d["balance"] -= pay
-                remaining -= pay
-        for d in working:
-            if d["balance"] > 0 and remaining > 0:
-                pay = min(remaining, d["balance"])
-                d["balance"] -= pay
-                remaining -= pay
-                break
-        schedule.append({"month": months, "remaining_total": round(sum(d["balance"] for d in working), 2)})
-    return {
-        "method": method,
-        "months": months,
-        "total_interest": round(total_interest, 2),
-        "order": [d["name"] for d in working],
-        "schedule": schedule[:120],
-    }
-
 @api.get("/debts/strategy")
 async def debt_strategy(user: dict = Depends(get_current_user), method: str = "avalanche",
                         extra_payment: float = Query(0.0, ge=0, le=MAX_RUPEES)):
@@ -731,10 +900,16 @@ async def pay_debt(did: str, body: DebtPayIn, user: dict = Depends(get_current_u
     before = _simulate_debts(debts)
     pay = round(min(body.amount, d["balance"]), 2)
     new_bal = round(d["balance"] - pay, 2)
-    await db.debts.update_one({"id": did}, {"$set": {"balance": new_bal}})
+    # Only if the balance is still what we read: a double-tap can't be applied to a stale balance.
+    done = await db.debts.update_one({"id": did, "user_id": user["id"], "balance": d["balance"]},
+                                     {"$set": {"balance": new_bal}})
+    if not done.matched_count:
+        raise HTTPException(409, "This debt was just updated. Please check the new balance and try again.")
     after = _simulate_debts([{**x, "balance": new_bal if x["id"] == did else x["balance"]} for x in debts])
-    months_saved = max(0, before["months"] - after["months"])
-    interest_saved = max(0.0, round(before["total_interest"] - after["total_interest"], 2))
+    # Unknown (0) while the current payments would never clear the debts.
+    known = before["payable"] and after["payable"]
+    months_saved = max(0, before["months"] - after["months"]) if known else 0
+    interest_saved = max(0.0, round(before["total_interest"] - after["total_interest"], 2)) if known else 0.0
     pts = int(pay // 100)
     if pts > 0:
         await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": pts}})
@@ -778,17 +953,20 @@ SCORE_ACTIONS = {
 }
 
 async def _health_data(user: dict):
-    ym = now_utc().strftime("%Y-%m")
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
+    ym, _ = month_keys()
+    exps = await load_transactions(user["id"], month_start())
+    sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
 
-    month_spend = sum(e["amount"] for e in exps if str(e.get("date", ""))[:7] == ym)
+    month_spend = sum(e["amount"] for e in exps if month_of(e) == ym)
     total_saved = sum(g.get("saved_amount", 0) for g in goals)
     total_debt = sum(d["balance"] for d in debts)
-    investment_spend = sum(e["amount"] for e in exps if e.get("category") == "Investments" and str(e.get("date", ""))[:7] == ym)
+    investment_spend = sum(e["amount"] for e in exps if e.get("category") == "Investments" and month_of(e) == ym)
     # Legacy records with NaN/Infinity (or sums that overflow) would make int() below raise.
+    # An active SIP is monthly investing even if this month's instalment isn't logged as an expense.
+    investment_spend = max(investment_spend, sum(s["monthly_amount"] for s in sips if s.get("active", True)))
     _require_finite(month_spend, total_saved, total_debt, investment_spend)
 
     # Sub-scores (each out of 100)
@@ -797,7 +975,7 @@ async def _health_data(user: dict):
     if budgets:
         breaches = 0
         for b in budgets:
-            spent = sum(e["amount"] for e in exps if e.get("category") == b["category"] and str(e.get("date", ""))[:7] == ym)
+            spent = sum(e["amount"] for e in exps if e.get("category") == b["category"] and month_of(e) == ym)
             if spent > b["monthly_limit"]:
                 breaches += 1
         budget_adherence = max(0, 100 - (breaches * 20))
@@ -806,6 +984,10 @@ async def _health_data(user: dict):
     emergency_score = min(100, int(total_saved / 500))
     discipline = min(100, user.get("streak_days", 1) * 5)
 
+    # What the score is missing: it still works, but the app can say what would make it more accurate.
+    missing = [label for label, have in (
+        ("this month's spending", exps), ("budgets", budgets), ("savings goals", goals),
+        ("investments or SIPs", sips or investment_spend)) if not have]
     overall = int(0.25 * savings_rate + 0.2 * budget_adherence + 0.2 * debt_health + 0.15 * emergency_score + 0.1 * investment_score + 0.1 * discipline)
     return {
         "overall": overall,
@@ -821,7 +1003,8 @@ async def _health_data(user: dict):
             "month_spend": round(month_spend, 2),
             "total_saved": round(total_saved, 2),
             "total_debt": round(total_debt, 2),
-        }
+        },
+        "missing": missing,
     }
 
 @api.get("/health-score")
@@ -842,9 +1025,9 @@ async def health_breakdown(user: dict = Depends(get_current_user)):
     for c in weakest:
         a = SCORE_ACTIONS[c["key"]]
         actions.append({**a, "component": c["label"], "potential_gain": c["max"] - c["points"]})
-    today = now_utc().date().isoformat()
+    today = today_ist().isoformat()
     snaps = await db.health_snapshots.find({"user_id": user["id"]}, {"_id": 0}).sort("date", -1).to_list(60)
-    prev = next((s for s in snaps if s["date"] <= (now_utc() - timedelta(days=6)).date().isoformat()), None)
+    prev = next((s for s in snaps if s["date"] <= (today_ist() - timedelta(days=6)).isoformat()), None)
     delta = (overall - prev["score"]) if prev else None
     change_reason = None
     if prev and prev.get("components"):
@@ -858,20 +1041,20 @@ async def health_breakdown(user: dict = Depends(get_current_user)):
         {"$set": {"user_id": user["id"], "date": today, "score": overall,
                   "components": {c["key"]: c["points"] for c in comps}}}, upsert=True)
     return {"overall": overall, "target": target, "components": comps, "actions": actions,
-            "totals": d["totals"], "delta": delta, "change_reason": change_reason}
+            "totals": d["totals"], "missing": d["missing"], "delta": delta, "change_reason": change_reason}
 
 # ------------------ NUDGES ------------------
 @api.get("/nudges")
 async def nudges(user: dict = Depends(get_current_user)):
-    ym = now_utc().strftime("%Y-%m")
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
+    ym, _ = month_keys()
+    exps = await load_transactions(user["id"], month_start())
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     out = []
     # budget breaches
     for b in budgets:
-        spent = sum(e["amount"] for e in exps if e.get("category") == b["category"] and str(e.get("date", ""))[:7] == ym)
+        spent = sum(e["amount"] for e in exps if e.get("category") == b["category"] and month_of(e) == ym)
         pct = (spent / b["monthly_limit"]) * 100 if b["monthly_limit"] else 0
         if pct >= 90:
             out.append({
@@ -928,12 +1111,12 @@ async def nudges(user: dict = Depends(get_current_user)):
 @api.get("/budget-alerts")
 async def budget_alerts(user: dict = Depends(get_current_user)):
     """Detailed per-category alerts based on current-month spend vs limits."""
-    ym = now_utc().strftime("%Y-%m")
+    ym, _ = month_keys()
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
+    exps = await load_transactions(user["id"], month_start())
     alerts = []
     for b in budgets:
-        spent = sum(e["amount"] for e in exps if e.get("category") == b["category"] and str(e.get("date", ""))[:7] == ym)
+        spent = sum(e["amount"] for e in exps if e.get("category") == b["category"] and month_of(e) == ym)
         pct = (spent / b["monthly_limit"]) * 100 if b["monthly_limit"] else 0
         if pct >= 100:
             level = "exceeded"
@@ -961,33 +1144,35 @@ async def budget_alerts(user: dict = Depends(get_current_user)):
     return {"alerts": alerts, "count": len(alerts), "critical": sum(1 for a in alerts if a["level"] in ("exceeded", "warning"))}
 
 # ------------------ RECURRING TRANSACTIONS ------------------
-def _advance_date(iso_date: str, freq: str) -> str:
-    dt = datetime.fromisoformat(iso_date).date() if "T" not in iso_date else datetime.fromisoformat(iso_date).date()
-    if freq == "daily":
-        dt = dt + timedelta(days=1)
-    elif freq == "weekly":
-        dt = dt + timedelta(days=7)
-    else:  # monthly
-        # add ~30 days approximation; roll month if possible
-        y, m = dt.year, dt.month
-        m += 1
-        if m > 12:
-            m = 1; y += 1
-        try:
-            dt = dt.replace(year=y, month=m)
-        except ValueError:
-            dt = (dt + timedelta(days=30))
-    return dt.isoformat()
+def _advance_date(r: dict, current: str) -> str:
+    day = local_day(current) or today_ist()
+    return next_due(day, r["frequency"], r.get("due_day")).isoformat()
+
+def _recurring_txn(r: dict, when: str) -> dict:
+    return {
+        "id": new_id(), "user_id": r["user_id"],
+        "description": r["name"] + " (recurring)", "amount": float(r["amount"]), "category": r["category"],
+        "type": "income" if r.get("type") == "income" else "expense",
+        "date": when, "recurring_id": r["id"], "created_at": now_iso(),
+    }
+
+async def _claim_cycle(r: dict, current: str) -> Optional[str]:
+    """Move the item to its next due date, only if it is still due on `current`. Whoever wins this
+    step posts the transaction, so a double-tap or two open tabs can't post the same bill twice."""
+    new_due = _advance_date(r, current)
+    res = await db.recurring.update_one({"id": r["id"], "user_id": r["user_id"], "next_due": current},
+                                        {"$set": {"next_due": new_due, "last_posted": now_iso()}})
+    return new_due if res.modified_count else None
 
 @api.get("/recurring")
 async def list_recurring(user: dict = Depends(get_current_user)):
     rows = await db.recurring.find({"user_id": user["id"]}, {"_id": 0}).sort("next_due", 1).to_list(100)
-    today = now_utc().date().isoformat()
+    today = today_ist().isoformat()
     for r in rows:
         r["is_due"] = r["active"] and r["next_due"] <= today
     monthly_total = 0.0
     for r in rows:
-        if not r["active"]:
+        if not r["active"] or r.get("type") == "income":
             continue
         if r["frequency"] == "monthly":
             monthly_total += r["amount"]
@@ -1002,11 +1187,13 @@ async def add_recurring(body: RecurringIn, user: dict = Depends(get_current_user
     doc = {
         "id": new_id(),
         "user_id": user["id"],
-        "name": body.name.strip(),
+        "name": body.name,
         "amount": float(body.amount),
         "category": body.category,
+        "type": body.type,
         "frequency": body.frequency,
         "next_due": body.next_due,
+        "due_day": local_day(body.next_due).day,   # so "31st" survives short months
         "active": body.active,
         "created_at": now_iso(),
     }
@@ -1019,6 +1206,8 @@ async def update_recurring(rid: str, body: RecurringUpdate, user: dict = Depends
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     if not updates:
         return {"ok": True}
+    if "next_due" in updates:
+        updates["due_day"] = local_day(updates["next_due"]).day
     await db.recurring.update_one({"id": rid, "user_id": user["id"]}, {"$set": updates})
     return {"ok": True}
 
@@ -1033,42 +1222,30 @@ async def post_recurring(rid: str, user: dict = Depends(get_current_user)):
     r = await db.recurring.find_one({"id": rid, "user_id": user["id"]}, {"_id": 0})
     if not r:
         raise HTTPException(404, "Recurring not found")
-    exp = {
-        "id": new_id(),
-        "user_id": user["id"],
-        "description": r["name"] + " (recurring)",
-        "amount": float(r["amount"]),
-        "category": r["category"],
-        "date": now_iso(),
-        "created_at": now_iso(),
-    }
+    new_due = await _claim_cycle(r, r["next_due"])
+    if not new_due:
+        raise HTTPException(409, "This was just posted. Refresh to see it in your transactions.")
+    exp = _recurring_txn(r, now_local_iso())
     await db.expenses.insert_one(exp)
-    new_due = _advance_date(r["next_due"], r["frequency"])
-    await db.recurring.update_one({"id": rid}, {"$set": {"next_due": new_due, "last_posted": now_iso()}})
     exp.pop("_id", None)
     return {"expense": exp, "next_due": new_due}
 
 @api.post("/recurring/run-due")
 async def run_due(user: dict = Depends(get_current_user)):
     """Post all due recurring transactions in one shot."""
-    today = now_utc().date().isoformat()
+    today = today_ist().isoformat()
     due = await db.recurring.find({"user_id": user["id"], "active": True, "next_due": {"$lte": today}}, {"_id": 0}).to_list(100)
     posted = 0
     for r in due:
         # roll forward until next_due > today (handles missed cycles)
         current_due = r["next_due"]
-        while current_due <= today:
-            await db.expenses.insert_one({
-                "id": new_id(), "user_id": user["id"],
-                "description": r["name"] + " (recurring)",
-                "amount": float(r["amount"]),
-                "category": r["category"],
-                "date": current_due + "T00:00:00+00:00",
-                "created_at": now_iso(),
-            })
+        while current_due <= today and posted < 1000:
+            new_due = await _claim_cycle(r, current_due)
+            if not new_due:
+                break    # another request is posting this item
+            await db.expenses.insert_one(_recurring_txn(r, current_due[:10]))
             posted += 1
-            current_due = _advance_date(current_due, r["frequency"])
-        await db.recurring.update_one({"id": r["id"]}, {"$set": {"next_due": current_due, "last_posted": now_iso()}})
+            current_due = new_due
     return {"posted": posted}
 
 # ------------------ INVESTMENTS ------------------
@@ -1145,13 +1322,9 @@ async def del_holding(hid: str, user: dict = Depends(get_current_user)):
 @api.get("/investments/sips")
 async def list_sips(user: dict = Depends(get_current_user)):
     rows = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
-    today = now_utc().date()
+    today = today_ist()
     for s in rows:
-        try:
-            start = datetime.fromisoformat(s["start_date"]).date() if "T" not in s["start_date"] else datetime.fromisoformat(s["start_date"]).date()
-        except Exception:
-            start = today
-        months_run = max(0, (today.year - start.year) * 12 + (today.month - start.month))
+        months_run = sip_instalments(local_day(s.get("start_date")), today)
         s["months_run"] = months_run
         s["invested_so_far"] = round(months_run * s["monthly_amount"], 2)
     return rows
@@ -1210,30 +1383,18 @@ async def projection(user: dict = Depends(get_current_user), years: int = Query(
 # ------------------ CASHFLOW PREDICT ------------------
 @api.get("/cashflow/predict")
 async def cashflow_predict(user: dict = Depends(get_current_user)):
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
-    # avg daily spend last 30 days
-    cutoff = now_utc() - timedelta(days=30)
-    recent = [e for e in exps if _parse_dt(e["date"]) >= cutoff] if exps else []
-    total = sum(e["amount"] for e in recent)
-    days = max(1, len(set(str(e["date"])[:10] for e in recent))) if recent else 30
-    avg_daily = total / days if recent else 300
-    # 30-day forecast
-    forecast = []
-    assets = await db.assets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    bank = sum(a["value"] for a in assets if a.get("kind") in ("Bank", "Cash", "Savings"))
-    # Checked before use: a NaN bank total would otherwise silently fall back to 30000.
-    _require_finite(total, bank)
-    starting = bank if bank > 0 else 30000.0
-    bal = starting
-    warnings = []
-    for i in range(1, 31):
-        bal -= avg_daily
-        if i % 7 == 0:
-            bal += 8000  # weekly income assumption
-        forecast.append({"day": i, "balance": round(bal, 2)})
-        if bal < 2000 and not warnings:
-            warnings.append({"day": i, "message": "Cash likely below ₹2,000 — reduce dining out this week"})
-    return {"avg_daily_spend": round(avg_daily, 2), "forecast": forecast, "warnings": warnings}
+    """30-day forecast from the user's own records (see finance.forecast_cashflow)."""
+    uid, today = user["id"], today_ist()
+    spending = await load_transactions(uid, today - timedelta(days=29))
+    recurring = await db.recurring.find({"user_id": uid, "active": True}, {"_id": 0}).to_list(200)
+    debts = await db.debts.find({"user_id": uid}, {"_id": 0}).to_list(50)
+    assets = await db.assets.find({"user_id": uid}, {"_id": 0}).to_list(100)
+    money = [a["value"] for a in assets if a.get("kind") in ("Bank", "Cash", "Savings")]
+    _require_finite([e["amount"] for e in spending], money, [r["amount"] for r in recurring],
+                    [(d["balance"], d.get("min_payment") or 0) for d in debts])
+    result = forecast_cashflow(today, sum(money) if money else None, spending, recurring, debts)
+    _require_finite(result)
+    return result
 
 # ------------------ NUGPOINTS / REWARDS ------------------
 REWARDS_CATALOG = [
@@ -1255,9 +1416,11 @@ async def redeem(reward_id: str, user: dict = Depends(get_current_user)):
     reward = next((r for r in REWARDS_CATALOG if r["id"] == reward_id), None)
     if not reward:
         raise HTTPException(404, "Reward not found")
-    if user.get("nug_points", 0) < reward["points"]:
+    # Check and deduct in one database step, so two taps can't spend the same points.
+    paid = await db.users.update_one({"id": user["id"], "nug_points": {"$gte": reward["points"]}},
+                                     {"$inc": {"nug_points": -reward["points"]}})
+    if not paid.modified_count:
         raise HTTPException(400, "Not enough NugPoints")
-    await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": -reward["points"]}})
     await db.nug_events.insert_one({
         "id": new_id(), "user_id": user["id"], "kind": "redemption",
         "points": -reward["points"], "note": f"Redeemed {reward['title']}", "at": now_iso()
@@ -1304,13 +1467,11 @@ async def complete_lesson(body: LessonCompleteIn, user: dict = Depends(get_curre
     lesson = next((l for l in LESSONS if l["id"] == body.lesson_id), None)
     if not lesson:
         raise HTTPException(404, "Lesson not found")
-    existing = await db.lesson_progress.find_one({"user_id": user["id"], "lesson_id": body.lesson_id})
-    if existing:
+    done = await db.lesson_progress.update_one(
+        {"user_id": user["id"], "lesson_id": body.lesson_id},
+        {"$setOnInsert": {"id": new_id(), "score": body.score, "completed_at": now_iso()}}, upsert=True)
+    if done.upserted_id is None:
         return {"already_completed": True}
-    await db.lesson_progress.insert_one({
-        "id": new_id(), "user_id": user["id"], "lesson_id": body.lesson_id,
-        "score": body.score, "completed_at": now_iso()
-    })
     pts = lesson["xp"] + (10 if body.score >= 80 else 0)
     await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": pts}})
     await db.nug_events.insert_one({
@@ -1320,43 +1481,6 @@ async def complete_lesson(body: LessonCompleteIn, user: dict = Depends(get_curre
     return {"earned_points": pts}
 
 # ------------------ TAX ------------------
-def tax_new_regime(income: float) -> float:
-    # FY 2025-26 approx new regime slabs
-    slabs = [(300000, 0), (700000, 0.05), (1000000, 0.10), (1200000, 0.15), (1500000, 0.20), (float("inf"), 0.30)]
-    remaining = max(0.0, income - 75000)  # standard deduction
-    tax = 0.0
-    lower = 0.0
-    for upper, rate in slabs:
-        if remaining <= 0:
-            break
-        band = min(remaining, upper - lower)
-        tax += band * rate
-        remaining -= band
-        lower = upper
-    # section 87A rebate approx (income up to 7L pays 0)
-    if income - 75000 <= 700000:
-        tax = 0.0
-    return round(tax * 1.04, 2)  # +4% cess
-
-def tax_old_regime(income: float, ded_80c: float, hra: float, other: float) -> float:
-    ded_80c = min(ded_80c, 150000)
-    taxable = max(0.0, income - 50000 - ded_80c - hra - other)  # 50k std ded
-    slabs = [(250000, 0), (500000, 0.05), (1000000, 0.20), (float("inf"), 0.30)]
-    tax = 0.0
-    lower = 0.0
-    for upper, rate in slabs:
-        if taxable <= 0:
-            break
-        band = min(taxable - lower, upper - lower)
-        if band <= 0:
-            lower = upper
-            continue
-        tax += band * rate
-        lower = upper
-    if taxable <= 500000:
-        tax = 0.0
-    return round(tax * 1.04, 2)
-
 @api.post("/tax/estimate")
 async def tax_estimate(body: TaxIn, user: dict = Depends(get_current_user)):
     new_t = tax_new_regime(body.annual_income)
@@ -1367,7 +1491,9 @@ async def tax_estimate(body: TaxIn, user: dict = Depends(get_current_user)):
         "old_regime_tax": old_t,
         "recommended": better,
         "savings": round(abs(new_t - old_t), 2),
-        "note": "Educational estimate only. Not tax advice.",
+        "tax_year": TAX_YEAR_LABEL,
+        "note": (f"Educational estimate for {TAX_YEAR_LABEL}: salaried resident under 60, including standard deduction, "
+                 "87A rebate, surcharge and 4% cess. Not tax advice."),
     }
 
 # ------------------ AI COACH ------------------
@@ -1458,10 +1584,8 @@ async def _coach_snapshot(user: dict) -> str:
     amounts are left out and counted. No name, email or record ids are included, and nothing
     here is logged except a failing section's name and exception type."""
     uid = user["id"]
-    now = now_utc()
-    ym = now.strftime("%Y-%m")
-    last_ym = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    lines = [f"Current month: {ym} (day {now.day}; figures for this month are month-to-date). Amounts in INR."]
+    ym, last_ym = month_keys()
+    lines = [f"Current month: {ym} (day {today_ist().day}; figures for this month are month-to-date). Amounts in INR."]
     # income: None until cash flow loads; then a float, or "missing" when no income is recorded.
     state = {"skipped": 0, "income": None, "cats": None}
 
@@ -1481,7 +1605,7 @@ async def _coach_snapshot(user: dict) -> str:
 
     async def cashflow():
         exps = await db.expenses.find(
-            {"user_id": uid}, {"_id": 0, "amount": 1, "type": 1, "category": 1, "date": 1}).to_list(5000)
+            {"user_id": uid}, {"_id": 0, "amount": 1, "type": 1, "category": 1, "date": 1}).sort("date", -1).to_list(5000)
         inc = {ym: [0.0, 0], last_ym: [0.0, 0]}
         out_ = {ym: [0.0, 0], last_ym: [0.0, 0]}
         cats = {}
@@ -1489,7 +1613,7 @@ async def _coach_snapshot(user: dict) -> str:
         for e in exps:
             is_inc = e.get("type") == "income"
             any_spend = any_spend or not is_inc
-            month = str(e.get("date") or "")[:7]
+            month = month_of(e)
             if month not in inc:
                 continue
             a = amt(e.get("amount"))
@@ -1597,9 +1721,14 @@ async def _coach_snapshot(user: dict) -> str:
 
     async def recurring():
         rows = await db.recurring.find({"user_id": uid, "active": True},
-                                       {"_id": 0, "name": 1, "amount": 1, "frequency": 1}).to_list(100)
+                                       {"_id": 0, "name": 1, "amount": 1, "frequency": 1, "type": 1}).to_list(100)
+        incomes = [r for r in rows if r.get("type") == "income"]
+        rows = [r for r in rows if r.get("type") != "income"]
+        expected = [f"{_label(r.get('name'))} {_inr(a)}/{r.get('frequency')}" for r in incomes
+                    if (a := _fin(r.get("amount"))) is not None]
+        head = ["Expected recurring income (planned, not yet received): " + "; ".join(expected[:5]) + "."] if expected else []
         if not rows:
-            return ["Recurring commitments: none set up."]
+            return head + ["Recurring commitments: none set up."]
         per_month = {"monthly": 1, "weekly": 4.33, "daily": 30}
         total, parts, problems = 0.0, [], []
         for r in rows:
@@ -1621,7 +1750,7 @@ async def _coach_snapshot(user: dict) -> str:
                        + (", excluding those listed below" if problems else "") + ".")
         if problems:
             res.append("Recurring commitments left out of the monthly total: " + "; ".join(problems[:6]) + ".")
-        return res
+        return head + res
 
     async def goals():
         rows = await db.goals.find({"user_id": uid},
@@ -1973,8 +2102,6 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
 
 COACH_DAILY_LIMIT = _env_int("COACH_DAILY_LIMIT", 5)
 COACH_DEMO_DAILY_LIMIT = _env_int("COACH_DEMO_DAILY_LIMIT", 50)
-IST = timezone(timedelta(hours=5, minutes=30))
-
 def ist_day_start_iso() -> str:
     start = now_utc().astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
     return start.astimezone(timezone.utc).isoformat()
@@ -2314,16 +2441,19 @@ async def set_goal_autopilot(gid: str, body: GoalAutopilotIn, user: dict = Depen
     return {"ok": True}
 
 # ------------------ EMERGENCY FUND ------------------
-ESSENTIAL_CATS = {"Rent", "Bills", "Food", "Healthcare"}
+ESSENTIAL_CATS = {"Rent", "Bills", "Food", "Healthcare", "EMI", "Education"}
 
 async def _emergency_stats(user: dict, months: int = 6):
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
-    cutoff = now_utc() - timedelta(days=90)
-    ess = [e for e in exps if e.get("category") in ESSENTIAL_CATS and _parse_dt(e.get("date")) >= cutoff]
-    monthly_essentials = sum(e["amount"] for e in ess) / 3 if ess else 0
+    today = today_ist()
+    exps = [e for e in await load_transactions(user["id"], today - timedelta(days=89)) if e["day"] <= today]
+    ess = [e for e in exps if e.get("category") in ESSENTIAL_CATS]
+    # Average over the time actually covered (1 to 3 months): dividing a new user's first month by 3
+    # would make their target three times too small.
+    history_days = (today - min(e["day"] for e in exps)).days + 1 if exps else 0
+    monthly_essentials = sum(e["amount"] for e in ess) / min(3, max(1, history_days / 30)) if ess else 0
     if monthly_essentials == 0:
-        ym = now_utc().strftime("%Y-%m")
-        monthly_essentials = sum(e["amount"] for e in exps if str(e.get("date", ""))[:7] == ym)
+        ym, _ = month_keys()
+        monthly_essentials = sum(e["amount"] for e in exps if month_of(e) == ym)
     goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     ef_goal = next((g for g in goals if "emergency" in g["title"].lower()), None)
     current = ef_goal.get("saved_amount", 0) if ef_goal else 0
@@ -2335,7 +2465,8 @@ async def _emergency_stats(user: dict, months: int = 6):
         "recommended": round(recommended, 2),
         "current": round(current, 2),
         "gap": round(gap, 2),
-        "coverage_pct": round(min(100, (current / recommended * 100) if recommended else 100), 1),
+        "coverage_pct": round(min(100, (current / recommended * 100) if recommended else 0), 1),
+        "has_data": recommended > 0,   # False: no spending recorded yet, so no target can be worked out
         "goal_id": ef_goal["id"] if ef_goal else None,
         "goal_title": ef_goal["title"] if ef_goal else None,
     }
@@ -2401,9 +2532,8 @@ async def smart_alerts(user: dict = Depends(get_current_user)):
     alerts = []
     cf = await cashflow_predict(user=user)
     for w in cf.get("warnings", [])[:1]:
-        dstr = (now_utc() + timedelta(days=w["day"])).strftime("%b %d")
         alerts.append({"id": "risk-balance", "level": "risk", "title": "Balance risk ahead",
-                       "message": f"Your balance may fall below ₹2,000 around {dstr}.", "route": "/app/cashflow"})
+                       "message": w["message"] + ".", "route": "/app/cashflow"})
     ba = await budget_alerts(user=user)
     for a in ba["alerts"]:
         if a["level"] == "exceeded":
@@ -2434,10 +2564,8 @@ async def smart_alerts(user: dict = Depends(get_current_user)):
 # ------------------ AI ACTION CENTER ------------------
 @api.get("/action-center")
 async def action_center(user: dict = Depends(get_current_user)):
-    now = now_utc()
-    ym = now.strftime("%Y-%m")
-    last_ym = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
+    ym, last_ym = month_keys()
+    exps = await load_transactions(user["id"], (month_start() - timedelta(days=1)).replace(day=1))
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
@@ -2446,7 +2574,7 @@ async def action_center(user: dict = Depends(get_current_user)):
 
     cur, prev = {}, {}
     for e in exps:
-        m = str(e.get("date", ""))[:7]
+        m = month_of(e)
         if m == ym:
             cur[e["category"]] = cur.get(e["category"], 0) + e["amount"]
         elif m == last_ym:
@@ -2534,8 +2662,8 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
     now = now_utc()
     wk = now - timedelta(days=7)
     prev_wk = now - timedelta(days=14)
-    exps = await db.expenses.find({"user_id": user["id"], "type": {"$ne": "income"}}, {"_id": 0}).to_list(2000)
-    week_exps = [e for e in exps if _parse_dt(e.get("date")) >= wk]
+    exps = await load_transactions(user["id"], min(month_start(), today_ist() - timedelta(days=15)))
+    week_exps = [e for e in exps if wk <= _parse_dt(e.get("date")) <= now]
     prev_exps = [e for e in exps if prev_wk <= _parse_dt(e.get("date")) < wk]
     spent_week = sum(e["amount"] for e in week_exps)
     spent_prev = sum(e["amount"] for e in prev_exps)
@@ -2547,10 +2675,10 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
     contribs = await db.contributions.find({"user_id": user["id"]}, {"_id": 0}).to_list(500)
     saved_week = sum(c["amount"] for c in contribs if _parse_dt(c["at"]) >= wk)
 
-    ym = now.strftime("%Y-%m")
+    ym, _ = month_keys()
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     total_limit = sum(b["monthly_limit"] for b in budgets)
-    month_spend_budgeted = sum(e["amount"] for e in exps if str(e.get("date", ""))[:7] == ym and e["category"] in {b["category"] for b in budgets})
+    month_spend_budgeted = sum(e["amount"] for e in exps if month_of(e) == ym and e["category"] in {b["category"] for b in budgets})
     budget_used_pct = round(month_spend_budgeted / total_limit * 100, 1) if total_limit else None
 
     goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
@@ -2559,9 +2687,9 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
 
     health = await _health_data(user)
     score = health["overall"]
-    today = now.date().isoformat()
+    today = today_ist().isoformat()
     snaps = await db.health_snapshots.find({"user_id": user["id"]}, {"_id": 0}).sort("date", -1).to_list(60)
-    prev_snap = next((s for s in snaps if s["date"] <= (now - timedelta(days=6)).date().isoformat()), None)
+    prev_snap = next((s for s in snaps if s["date"] <= (today_ist() - timedelta(days=6)).isoformat()), None)
     score_delta = (score - prev_snap["score"]) if prev_snap else None
     await db.health_snapshots.update_one(
         {"user_id": user["id"], "date": today},
@@ -2585,7 +2713,7 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
 # ------------------ STREAK CHECK-IN ------------------
 @api.post("/checkin")
 async def daily_checkin(user: dict = Depends(get_current_user)):
-    today = now_utc().date()
+    today = today_ist()
     last = user.get("last_checkin")
     if last == today.isoformat():
         raise HTTPException(400, "Already checked in today")
@@ -2612,10 +2740,12 @@ async def daily_checkin(user: dict = Depends(get_current_user)):
             savers += 1
             saver_earned = True
     total = 10 + milestone_bonus
-    await db.users.update_one(
-        {"id": user["id"]},
+    done = await db.users.update_one(
+        {"id": user["id"], "last_checkin": last},   # only if nobody checked in since we looked
         {"$set": {"streak_days": streak, "last_checkin": today.isoformat(), "streak_savers": savers},
          "$inc": {"nug_points": total}})
+    if not done.modified_count:
+        raise HTTPException(400, "Already checked in today")
     note = f"Daily check-in (day {streak})" + (" + 7-day streak bonus" if milestone_bonus else "")
     if saver_used:
         note += " · streak-saver pass used"
@@ -2627,7 +2757,7 @@ async def daily_checkin(user: dict = Depends(get_current_user)):
 
 @api.get("/checkin/status")
 async def checkin_status(user: dict = Depends(get_current_user)):
-    today = now_utc().date().isoformat()
+    today = today_ist().isoformat()
     streak = user.get("streak_days", 0)
     return {
         "checked_in_today": user.get("last_checkin") == today,
@@ -2642,11 +2772,10 @@ ALLOC_DISCLAIMER = "Educational guidance based on your own data — not register
 @api.get("/allocate")
 async def allocate_money(user: dict = Depends(get_current_user),
                          amount: Optional[float] = Query(None, ge=0, le=MAX_RUPEES)):
-    now = now_utc()
-    ym = now.strftime("%Y-%m")
-    exps = await db.expenses.find({"user_id": user["id"]}, {"_id": 0}).to_list(2000)
-    income_m = sum(e["amount"] for e in exps if e.get("type") == "income" and str(e.get("date", ""))[:7] == ym)
-    spend_m = sum(e["amount"] for e in exps if e.get("type") != "income" and str(e.get("date", ""))[:7] == ym)
+    ym, _ = month_keys()
+    exps = await load_transactions(user["id"], month_start(), income=True)
+    income_m = sum(e["amount"] for e in exps if e.get("type") == "income" and month_of(e) == ym)
+    spend_m = sum(e["amount"] for e in exps if e.get("type") != "income" and month_of(e) == ym)
     surplus = max(0.0, income_m - spend_m)
     amt = float(amount) if amount and amount > 0 else (round(surplus) if surplus >= 1000 else 10000.0)
 
@@ -2684,7 +2813,9 @@ async def allocate_money(user: dict = Depends(get_current_user),
             items.append({
                 "key": k, "label": f"Pay down {d['name']}", "amount": a, "pct": pct,
                 "reasoning": f"At {d['apr']}% APR this debt costs you ~₹{int(d['balance'] * d['apr'] / 1200)}/month in interest — clearing it is the highest guaranteed return you can get.",
-                "impact": f"Saves ~₹{int(max(0, before['total_interest'] - after['total_interest']))} in future interest and {max(0, before['months'] - after['months'])} month(s) of repayment.",
+                "impact": (f"Saves ~₹{int(max(0, before['total_interest'] - after['total_interest']))} in future interest and {max(0, before['months'] - after['months'])} month(s) of repayment."
+                           if before["payable"] and after["payable"] else
+                           "Your current minimum payments don't clear your debts, so paying extra is the way out."),
                 "route": "/app/debts", "action_label": "Pay it now",
             })
         elif k == "emergency":
@@ -2710,7 +2841,7 @@ async def allocate_money(user: dict = Depends(get_current_user),
             items.append({
                 "key": k, "label": "Invest (SIP / index funds)", "amount": a, "pct": pct,
                 "reasoning": "Money invested early compounds — long-term index investing historically beats idle cash.",
-                "impact": f"Could grow to ~₹{int(fv)} in 10 years at 12% average return.",
+                "impact": f"Illustration only: at an assumed 12% a year this would be ~₹{int(fv)} in 10 years. Actual returns vary and can be negative.",
                 "route": "/app/investments", "action_label": "Set up SIP",
             })
         else:
@@ -2722,6 +2853,8 @@ async def allocate_money(user: dict = Depends(get_current_user),
             })
     return {
         "amount": round(amt, 2), "surplus": round(surplus, 2),
+        # False: the amount is only an example (₹10,000), not money the app knows the user has.
+        "amount_from_data": bool(amount and amount > 0) or surplus >= 1000,
         "income_month": round(income_m, 2), "spend_month": round(spend_m, 2),
         "items": items, "disclaimer": ALLOC_DISCLAIMER,
     }
@@ -2795,7 +2928,7 @@ async def seed_recurring_demo():
     exists = await db.recurring.find_one({"user_id": u["id"]})
     if exists:
         return
-    today = now_utc().date()
+    today = today_ist()
     samples = [
         ("Netflix", 199, "Entertainment", "monthly", (today + timedelta(days=5)).isoformat()),
         ("Spotify Premium", 119, "Entertainment", "monthly", (today + timedelta(days=12)).isoformat()),
@@ -2873,6 +3006,9 @@ async def ensure_coach_indexes():
 async def startup():
     await db.users.create_index("email", unique=True)
     await db.expenses.create_index("user_id")
+    await db.expenses.create_index([("user_id", 1), ("date", -1)])
+    await db.expenses.create_index([("user_id", 1), ("import_key", 1)], unique=True,
+                                   partialFilterExpression={"import_key": {"$exists": True}}, name="import_once")
     await db.goals.create_index("user_id")
     await db.debts.create_index("user_id")
     await db.budgets.create_index([("user_id", 1), ("category", 1)], unique=True)
@@ -2897,8 +3033,7 @@ app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    # Strip whitespace so "a.com , b.com" in the env var still matches exactly.
-    allow_origins=[o.strip() for o in os.environ.get("CORS_ORIGINS", "*").split(",") if o.strip()],
+    allow_origins=allowed_origins(),
     allow_methods=["*"],
     allow_headers=["*"],
 )
