@@ -25,6 +25,8 @@ Nothing in this branch is live. Going live is your decision.
 - [ ] Register an email with a password, then use Google with the same email. It asks for the password once, connects, and next time opens directly
 - [ ] In one browser, sign in with Google, then sign in to a *different* password account. Every page shows the second account
 - [ ] In the browser tools (F12 → Application → Cookies) both login cookies say `Secure` and `HttpOnly`
+- [ ] With email on (see below): sign up with a code, reset a password, and get the "password was changed" email. Check the spam folder
+- [ ] With email on: an account that has a password, opened with Google, then "Get a code by email". Afterwards Google opens it directly
 - [ ] The Coach answers, counts down the daily limit, and "Try again" works
 - [ ] Every menu page opens on a phone and a computer, with no red errors in the browser console (F12)
 - [ ] Add income, a bill, an expense and a bank balance. The Cashflow numbers match your own sums
@@ -47,15 +49,37 @@ Nothing in this branch is live. Going live is your decision.
 - Existing logins keep working.
 - **Health scores can change.** The emergency part now counts only the emergency fund, and active SIPs count as investing.
 - The forecast starts from Net Worth. Without a bank balance it asks for one instead of assuming ₹30,000.
-- **People with a password who use Google are asked for the password once.** Those who forgot it can't connect Google until password reset exists. Decide how you will help them before going live.
+- **People with a password who use Google are asked for the password once.** Those who forgot it need an emailed code, so switch email on soon after going live.
 - Someone signed in to two accounts in one browser may have to log in again.
 - New passwords need 8 characters. Existing shorter ones still work.
 
 ### What changes in the database
 
-Only additions: new fields (`session_version`, `google_linked_at`, `deleting`, `done_ops` and `ops` on users; `due_day`, `type` and `debt_id` on recurring items; `import_key` and `cycle_key` on expenses; `ops` on goals, debts and lessons),
-a small `deleted_accounts` collection, and a few indexes on `expenses` and `users`.
+Only additions: new fields (`session_version`, `google_linked_at`, `email_verified_at`, `sessions_after`, `notice`, `deleting`, `done_ops` and `ops` on users; `due_day`, `type` and `debt_id` on recurring items; `import_key` and `cycle_key` on expenses; `ops` on goals, debts and lessons),
+a small `deleted_accounts` collection, `email_codes` and `email_limits` (both empty themselves), and a few indexes on `expenses` and `users`.
 Nothing is renamed or removed. Old records work without the new fields.
+
+## Switching email on (your decision, off by default)
+
+| | Resend | Brevo |
+|---|---|---|
+| Free | [3,000 a month, 100 a day](https://resend.com/pricing) | [300 a day](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan) |
+| First paid plan | [$20 a month for 50,000](https://resend.com/pricing) | [about $8 to $9 a month for 5,000](https://www.brevo.com/pricing/); its own pages disagree |
+| Without your own domain | [Only to yourself](https://resend.com/docs/knowledge-base/403-error-resend-dev-domain) | [Works, but from a replaced address that may look like spam](https://help.brevo.com/hc/en-us/articles/14925263522578-Comply-with-Gmail-Yahoo-and-Microsoft-s-requirements-for-email-senders) |
+| Retrying safely | [A key prevents duplicates](https://resend.com/docs/dashboard/emails/idempotency-keys) | We don't send one: a retry may rarely arrive twice |
+
+**Suggestion: Resend**, because retries can't send twice. Choose Brevo if you expect more than about 90 emails a day. Either way you need a domain you own.
+Resend [keeps sent emails for 30 days in the US](https://resend.com/security/gdpr); the codes in them are dead after 10 minutes.
+Render's free plan [blocks ordinary email ports](https://render.com/changelog/free-web-services-will-no-longer-allow-outbound-traffic-to-smtp-ports), so NugVio uses the providers' web APIs.
+Figures were read through web searches in January 2027: check them before signing up.
+
+1. Put the new backend **and** the new website live first. The old website can't finish a sign-up that needs a code.
+2. Create the provider account on the free plan, without a card. Add your domain and the DNS records it shows you.
+3. Create an API key that can only send.
+4. In Render, on **staging** first: set `EMAIL_PROVIDER`, `EMAIL_API_KEY` and `EMAIL_FROM`. A missing one stops the start and says so.
+5. Work through the two email checks in the staging list. Then do the same in production.
+
+**To switch it off:** remove `EMAIL_PROVIDER`. Sign-up works without codes again and nobody loses access.
 
 ## Undoing it
 

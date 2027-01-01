@@ -2,7 +2,7 @@
 
 Base address: `https://<backend>/api`. Live, interactive version on your own computer: http://localhost:8001/docs
 
-- Send `Authorization: Bearer <token>` with everything except register, login, Google sign-in and `/`.
+- Send `Authorization: Bearer <token>` with everything except the `/auth/…` routes for signing in, signing up and resetting a password, and `/`.
 - Bodies and answers are JSON. Dates are `YYYY-MM-DD`. Amounts are rupees.
 - A user only ever sees their own records. Someone else's id gives 404.
 
@@ -32,12 +32,18 @@ POST /api/expenses
 
 | Method | Path | What it does |
 |---|---|---|
-| POST | `/auth/register` | Create an account (8+ character password) |
+| POST | `/auth/register` | Create an account (8+ character password). With email on: 202 with `verify: true` and a `ticket`, and no account yet |
+| POST | `/auth/register/verify` | Finish it: `ticket`, `code`. Returns `token` |
+| GET | `/auth/options` | `{"email": true}` when codes can be sent |
+| POST | `/auth/password/forgot` | `email`. Always the same answer, with a `ticket` |
+| POST | `/auth/password/reset` | `ticket`, `code`, `new_password`, optional `link_token`. Ends every session. Returns `google_linked`, `unconfirmed_before` |
+| POST | `/auth/code/resend` | `ticket`. A new code; the old one stops working |
+| POST | `/account/email/code`, `/account/email/verify` | Confirm the email of an older account (signed in) |
 | POST | `/auth/login` | Sign in; returns `token` |
 | POST | `/auth/logout` | Sign out on this device |
 | POST | `/auth/google/session` | Finish Google sign-in. 409 with `link_token` if the email has an unconnected password account |
 | POST | `/auth/google/link` | Connect Google to that account: `link_token`, `password` |
-| GET | `/auth/me` | The signed-in user, with `has_password` |
+| GET | `/auth/me` | The signed-in user, with `has_password` and `can_confirm_email` |
 | PATCH | `/me` | Change name, currency or notification settings |
 | POST | `/account/password` | Change password; signs out other devices; returns a new `token` |
 | POST | `/account/logout-others` | Sign out other devices; returns a new `token` |

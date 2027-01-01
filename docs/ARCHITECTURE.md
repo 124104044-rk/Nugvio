@@ -79,6 +79,7 @@ Some actions need several saves. Two patterns keep them correct:
 
 - **Email and password:** `/auth/login` checks the bcrypt hash and returns a token (JWT) that lasts 7 days. The browser keeps it in `localStorage` and sends it as `Authorization: Bearer …`.
 - **Google:** handled by Emergent's service. The backend exchanges a one-time id for a `session_token` cookie.
+- **Email codes:** when a provider is configured, sign-up and forgotten passwords use a code sent by email. Explained in SECURITY.md.
 - **Signing out other devices:** each token carries the user's `session_version`. "Sign out other devices" and a password change raise that number, so older tokens stop working.
 
 More in [SECURITY.md](SECURITY.md).

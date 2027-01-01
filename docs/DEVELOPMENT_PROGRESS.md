@@ -1,7 +1,7 @@
 # Progress (read this first when resuming)
 
 **Branch:** `dev/autonomous-sprint`, started from `integration/security-coach` at `d25acdd`.
-**Latest code commit:** `b397be4`. The results below were measured on it. Anything after it is documentation only (check with `git log -1 -- backend frontend`).
+**Latest code commit:** `454e101`. The results below were measured on it. Anything after it is documentation only (check with `git log -1 -- backend frontend`).
 **Live site:** unchanged. Nothing was merged or deployed.
 
 ## Done
@@ -15,15 +15,39 @@
 | `2b457c4` | Health score fix, dark mode, phone layout, browser walk |
 | `c50a29f` | Documentation |
 | `6bf6b00` | Landing page no longer advertises vouchers, a paid plan or a trial |
-
 | `210dd42` | Independent review repairs, backend |
 | `b9c6446`, `b397be4` | Independent review repairs, website |
+| `cb2f4ea`, `454e101` | Email verification and password recovery (email itself is off) |
+
+## Email verification and password recovery
+
+Built and tested with pretend email only. **No provider account exists, nothing was sent, nothing was bought.** Tests are in `test_email_recovery.py` and `emailCodes.test.jsx`.
+
+| # | Asked for | How |
+|---|---|---|
+| 1 | Verify new sign-ups | The account is created only when the code comes back |
+| 2 | Forgot and reset password | `/forgot` page, `/auth/password/forgot` and `/reset` |
+| 3 | Secure single-use codes | 8 random digits plus a secret ticket in the browser; deleted in one step on use |
+| 4, 5 | 10 minutes, 5 tries | Tries are counted before comparing |
+| 6 | Cooldown and limits | By email: 1 a minute, 5 an hour, 20 a day. By IP: 30 requests and 60 tries an hour. Stored in MongoDB, so a restart doesn't clear them |
+| 7 | No plain codes stored or logged | Keyed hashes (HMAC); a test searches the database and logs |
+| 8 | Generic answers | Same answer and work for every address, login included. While email is off, sign-up still says "Email already registered" |
+| 9 | End sessions and other codes | In the same database step as the new password |
+| 10 | Security notice | Sent after a reset, and again at the next start if it failed |
+| 11 | Google after recovery | Connected only with proof of both the mailbox and that Google account |
+| 12 | Races, replay, pre-hijacking | Run on a real MongoDB with up to 30 requests at once |
+| 13 | Older accounts | Nothing changes for them. Optional "Confirm your email"; a warning after resetting an account that was never confirmed |
+
+Providers (`emailer.py`): Resend and Brevo. Comparison and steps: DEPLOYMENT_AND_ROLLBACK.md.
+
+Also fixed: a password change started with the old password can no longer overwrite a reset that finished meanwhile.
+To check that the tests work, five protections were removed one at a time. Four were caught. The fifth (single use) was hidden by other safeguards, so it now has its own test.
 
 ## Independent review (Codex, of `6bf6b00`)
 
 | # | Finding | Status | Where | Proof |
 |---|---|---|---|---|
-| 1 | Google linked accounts by email | Fixed. An unconnected password account needs its password once. Nothing merged or migrated. Recovery by email is **not built** | `google_session`, `google_link`, `AuthCallback.jsx` | `test_account_safety.py`, `googleLink.test.jsx` |
+| 1 | Google linked accounts by email | Fixed. An unconnected password account needs its password once. Nothing merged or migrated. Recovery by email was built later, see above | `google_session`, `google_link`, `AuthCallback.jsx` | `test_account_safety.py`, `googleLink.test.jsx` |
 | 2 | `client_ip` trusted any sender | Fixed in code. **Render itself not verified** | `security.py`, `TRUSTED_PROXIES` | `test_security_limits.py` |
 | 3 | Cookies and mixed credentials | Fixed. Real Google and real browsers on the live domains not tested | `_set_login_cookie`, `_authenticate` | `test_account_safety.py` |
 | 4 | Deletion and export | Fixed, including unknown old collections, running requests and interruptions. Production was not looked at | "ACCOUNT DELETION" in `server.py` | `test_account_safety.py` |
@@ -54,28 +78,29 @@ One choice to review in 6: income due *today* still counts as expected, and is l
 
 | Check | Command | Result |
 |---|---|---|
-| Backend, with failures and races on a real local MongoDB 9.0 | `NUGVIO_TEST_MONGO_URL=mongodb://127.0.0.1:27017 python -m pytest` | 574 passed |
-| Backend, memory only | `python -m pytest` | 556 passed, 18 skipped (the skipped ones need MongoDB) |
-| Frontend | `yarn test:ci` | 82 passed |
+| Backend, with failures and races on a real local MongoDB 9.0 | `NUGVIO_TEST_MONGO_URL=mongodb://127.0.0.1:27017 python -m pytest` | 621 passed |
+| Backend, memory only | `python -m pytest` | 597 passed, 24 skipped (the skipped ones need MongoDB) |
+| Frontend | `yarn test:ci` | 89 passed |
 | Production build, warnings as errors | `CI=true REACT_APP_BACKEND_URL=https://nugvio.onrender.com yarn build` | Passed |
 | Older live API tests, local server | see TESTING_GUIDE.md | 41 passed |
 | Browser walk, local server | `node e2e/smoke.js` | 0 problems |
+| Browser walk with a pretend mailbox: sign-up, reset, other device signed out, notice | by hand, local server | 8 of 8 passed |
 | Restart during a deletion, local server | by hand | Finished at startup |
 
 The new tests were also run against the old code: the ones for each finding failed there.
 
-Not tested: real Google sign-in, real Gemini answers, real phones, Render's proxy, real bank messages, staging. See the end of TESTING_GUIDE.md.
+Not tested: real email delivery, real Google sign-in, real Gemini answers, real phones, Render's proxy, real bank messages, staging. See the end of TESTING_GUIDE.md.
 
 ## Blockers before going live
 
 1. **Staging check of the visitor address on Render** (finding 2).
 2. **Staging check of real Google sign-in**, including connecting a password account (findings 1 and 3).
-3. **A way to help people who use Google but forgot their NugVio password.** Needs an email service, or an owner who checks by hand.
+3. **Switching email on**, for people who forgot their password. Needs a domain and a free provider account, both yours to create. Then a staging check of real delivery.
 4. Comparing a few salaries with the official tax calculator.
 
 ## Not done
 
-1. Email verification, password reset, short-lived tokens, device list. Designs are in SECURITY.md. They need an email provider and a decision about domains.
+1. Short-lived tokens and a device list. Designs are in SECURITY.md. They need a decision about domains.
 2. Login limits that survive a restart (design: store them in MongoDB).
 3. Health score for a new user starts around 40 because "no debts" and "no budgets broken" score full marks. Changing it is a product decision.
 4. Health score's debt part uses a fixed ₹5,00,000 scale, not income.
@@ -87,8 +112,8 @@ Not tested: real Google sign-in, real Gemini answers, real phones, Render's prox
 10. Tax rules need a review after every Budget.
 
 ## Decisions for the owner
-- Is there an email provider you want to use, and a budget for it?
-- How should people who forgot their password, but use Google, be helped before email verification exists?
+- Resend or Brevo? And which domain should emails come from? Resend is suggested.
+- Should older accounts have to confirm their email some day? Today it is optional.
 
 ## Next action
 Set up staging and work through the checklist in [DEPLOYMENT_AND_ROLLBACK.md](DEPLOYMENT_AND_ROLLBACK.md).

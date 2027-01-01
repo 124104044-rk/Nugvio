@@ -54,6 +54,9 @@ node e2e/smoke.js
 ```
 Pictures of every page go to `frontend/e2e/shots/`. Requests meant for the live server are sent to your local one.
 
+### Email
+Tests never send email. `tests/test_email_recovery.py` uses a pretend mailbox (`Outbox`) and a pretend provider website.
+
 ## Writing a test
 
 Copy a short one from `backend/tests/test_features.py`:
@@ -71,6 +74,7 @@ def test_emergency_target_for_a_new_user_is_not_divided_by_three(app):
 
 ## Needs you (no one can test these without your accounts)
 
+- [ ] Real emails on staging: do they arrive, and not in spam?
 - [ ] Google sign-in, start to finish, on staging
 - [ ] A real Coach answer with your Gemini key
 - [ ] The Android and iPhone browsers you care about
