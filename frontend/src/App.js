@@ -9,6 +9,7 @@ import Page from "@/components/Page";
 
 import Landing from "@/pages/Landing";
 import AuthPage from "@/pages/Auth";
+import Forgot from "@/pages/Forgot";
 import AppShell from "@/components/AppShell";
 
 // Each page downloads only when it is opened, so the first screen loads faster.
@@ -80,6 +81,7 @@ function AppRoutes() {
             <Route path="/" element={<Landing />} />
             <Route path="/login" element={<AuthPage mode="login" />} />
             <Route path="/signup" element={<AuthPage mode="signup" />} />
+            <Route path="/forgot" element={<Forgot />} />
             <Route path="/app" element={<Protected><Dashboard /></Protected>} />
             <Route path="/app/expenses" element={<Protected><Expenses /></Protected>} />
             <Route path="/app/recurring" element={<Protected><Recurring /></Protected>} />

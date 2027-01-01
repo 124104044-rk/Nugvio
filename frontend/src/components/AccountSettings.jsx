@@ -6,6 +6,7 @@ import { api, TOKEN_KEY } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { isoDay } from "@/lib/dates";
 import { attempt, useLoad } from "@/lib/useLoad";
+import EmailCode from "@/components/EmailCode";
 
 // The server sends a new token when it ends the other sessions. Google sign-ins use a cookie instead.
 const keepSignedIn = (data) => { if (localStorage.getItem(TOKEN_KEY)) localStorage.setItem(TOKEN_KEY, data.token); };
@@ -14,7 +15,8 @@ const keepSignedIn = (data) => { if (localStorage.getItem(TOKEN_KEY)) localStora
 export default function AccountSettings() {
   const { logout } = useAuth();
   const nav = useNavigate();
-  const { data: me } = useLoad("/auth/me");
+  const { data: me, reload } = useLoad("/auth/me");
+  const [check, setCheck] = useState({ ticket: "", code: "" });
   const hasPassword = me?.has_password !== false;
   const [pw, setPw] = useState({ current: "", next: "" });
   const [del, setDel] = useState({ open: false, word: "", password: "" });
@@ -34,6 +36,19 @@ export default function AccountSettings() {
     keepSignedIn(data);
     setPw({ current: "", next: "" });
     toast.success("Password changed. Other devices were signed out.");
+  };
+
+  const confirmEmail = async (e) => {
+    e.preventDefault();
+    if (!check.ticket) {
+      const sent = await run(() => api.post("/account/email/code"), "Couldn't send the code. Please try again.");
+      if (sent) setCheck({ ticket: sent.ticket, code: "" });
+      return;
+    }
+    if (!(await run(() => api.post("/account/email/verify", check), "Couldn't confirm your email. Please try again."))) return;
+    toast.success("Email confirmed");
+    setCheck({ ticket: "", code: "" });
+    reload();
   };
 
   const logoutOthers = async () => {
@@ -67,6 +82,13 @@ export default function AccountSettings() {
     <>
       <div className="card p-6" data-testid="settings-security">
         <div className="flex items-center gap-2 font-bold mb-4"><ShieldCheck size={17} /> Security</div>
+        {me?.can_confirm_email && (
+          <form onSubmit={confirmEmail} className="border-b border-[var(--border)] pb-4 mb-4" data-testid="confirm-email">
+            <p className="text-sm mb-3"><b>Confirm your email.</b> It shows that {me.email} is really yours. Your account works either way.</p>
+            {check.ticket && <EmailCode ticket={check.ticket} value={check.code} onChange={(code) => setCheck({ ...check, code })} />}
+            <button data-testid="confirm-email-submit" disabled={busy} className="pill-btn btn-ghost text-sm">{check.ticket ? "Confirm" : "Email me a code"}</button>
+          </form>
+        )}
         {hasPassword ? (
           <form onSubmit={changePassword} className="space-y-3">
             <div>

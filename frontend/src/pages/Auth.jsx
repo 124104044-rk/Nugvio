@@ -2,12 +2,17 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { LOGO_URL, apiErrorMessage } from "@/lib/api";
+import EmailCode, { useEmailOn } from "@/components/EmailCode";
 import { toast } from "sonner";
 
 export default function AuthPage({ mode }) {
   const isLogin = mode === "login";
   const nav = useNavigate();
-  const { login, register } = useAuth();
+  const { login, register, verifySignup } = useAuth();
+  const emailOn = useEmailOn();
+  const [ticket, setTicket] = useState(""); // set while a new account waits for the code from the email
+  const [code, setCode] = useState("");
+  const verifying = !isLogin && !!ticket;
   const [name, setName] = useState("");
   const [email, setEmail] = useState(isLogin ? "demo@nugvio.in" : "");
   const [password, setPassword] = useState(isLogin ? "Nugvio@123" : "");
@@ -19,7 +24,11 @@ export default function AuthPage({ mode }) {
     setBusy(true); setErr("");
     try {
       if (isLogin) await login(email, password);
-      else await register(name, email, password);
+      else if (verifying) await verifySignup(ticket, code);
+      else {
+        const r = await register(name, email, password);
+        if (r.verify) { setTicket(r.ticket); return; }
+      }
       toast.success(isLogin ? "Welcome back" : "Welcome to NugVio");
       nav("/app");
     } catch (e2) {
@@ -55,9 +64,10 @@ export default function AuthPage({ mode }) {
       <div className="flex items-center justify-center p-6 paper-grain">
         <form onSubmit={submit} className="w-full max-w-sm card p-8" data-testid="auth-form">
           <div className="md:hidden flex justify-center mb-4"><img src={LOGO_URL} className="h-10 w-auto" alt=""/></div>
-          <h1 className="text-3xl font-bold mb-1">{isLogin ? "Welcome back" : "Create your account"}</h1>
-          <p className="text-sm text-[var(--ink-soft)] mb-6">{isLogin ? "Log in to your NugVio dashboard" : "Start nudging your money in 30 seconds"}</p>
+          <h1 className="text-3xl font-bold mb-1">{isLogin ? "Welcome back" : verifying ? "Check your email" : "Create your account"}</h1>
+          <p className="text-sm text-[var(--ink-soft)] mb-6">{isLogin ? "Log in to your NugVio dashboard" : verifying ? `We sent an email to ${email}. Type the code from it to finish.` : "Start nudging your money in 30 seconds"}</p>
 
+          {verifying ? <EmailCode ticket={ticket} value={code} onChange={setCode} /> : (<>
           {!isLogin && (
             <div className="mb-3">
               <label htmlFor="auth-name" className="text-xs font-semibold text-[var(--ink-soft)]">Name</label>
@@ -72,13 +82,16 @@ export default function AuthPage({ mode }) {
             <label htmlFor="auth-password" className="text-xs font-semibold text-[var(--ink-soft)]">Password</label>
             <input id="auth-password" data-testid="auth-password" type="password" className="input mt-1" value={password} onChange={e=>setPassword(e.target.value)} required minLength={isLogin ? undefined : 8} maxLength={isLogin ? 1024 : 72} autoComplete={isLogin ? "current-password" : "new-password"}/>
             {!isLogin && <p className="text-xs text-[var(--ink-soft)] mt-1">At least 8 characters.</p>}
+            {isLogin && emailOn && <Link to="/forgot" className="text-xs font-semibold text-[var(--blue)] inline-block mt-2" data-testid="forgot-link">Forgot password?</Link>}
           </div>
+          </>)}
 
           {err && <div className="text-sm text-[var(--coral)] my-2" role="alert" data-testid="auth-error">{err}</div>}
 
           <button data-testid="auth-submit" disabled={busy} className="pill-btn btn-primary w-full mt-2">
-            {busy ? "Please wait…" : isLogin ? "Log in" : "Create account"}
+            {busy ? "Please wait…" : isLogin ? "Log in" : verifying ? "Confirm and continue" : "Create account"}
           </button>
+          {verifying && <button type="button" data-testid="signup-back" onClick={() => { setTicket(""); setCode(""); setErr(""); }} className="pill-btn btn-ghost w-full mt-2">Change email or password</button>}
 
           <div className="flex items-center gap-3 my-4">
             <div className="flex-1 h-px bg-[var(--border)]" />

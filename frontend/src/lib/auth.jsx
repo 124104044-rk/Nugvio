@@ -89,7 +89,12 @@ export function AuthProvider({ children }) {
   const login = async (email, password) => signedIn((await api.post("/auth/login", { email, password })).data);
   const googleSession = async (session_id) => signedIn((await api.post("/auth/google/session", { session_id })).data);
   const linkGoogle = async (link_token, password) => signedIn((await api.post("/auth/google/link", { link_token, password })).data);
-  const register = async (name, email, password) => signedIn((await api.post("/auth/register", { name, email, password })).data);
+  // With email switched on, this only sends a code: { verify: true, ticket }. verifySignup finishes it.
+  const register = async (name, email, password) => {
+    const { data } = await api.post("/auth/register", { name, email, password });
+    return data.verify ? data : signedIn(data);
+  };
+  const verifySignup = async (ticket, code) => signedIn((await api.post("/auth/register/verify", { ticket, code })).data);
   const logout = async () => {
     try { await api.post("/auth/logout"); } catch {}
     localStorage.removeItem(TOKEN_KEY);
@@ -99,7 +104,7 @@ export function AuthProvider({ children }) {
   const refresh = useCallback(() => load(), [load]);
 
   return (
-    <AuthCtx.Provider value={{ user, authError, login, register, googleSession, linkGoogle, logout, refresh, setUser }}>
+    <AuthCtx.Provider value={{ user, authError, login, register, verifySignup, googleSession, linkGoogle, logout, refresh, setUser }}>
       {children}
     </AuthCtx.Provider>
   );

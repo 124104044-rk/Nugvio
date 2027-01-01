@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import { toast } from "sonner";
 import { apiErrorMessage } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { useEmailOn } from "@/components/EmailCode";
 
 const clearHash = () => window.history.replaceState(null, "", window.location.pathname);
 
@@ -11,6 +12,7 @@ export default function AuthCallback() {
   const nav = useNavigate();
   const location = useLocation();
   const { setUser, googleSession, linkGoogle } = useAuth();
+  const emailOn = useEmailOn();
   const hasProcessed = useRef(false);
   const [link, setLink] = useState(null); // { token, message }: this email has a password account
   const [password, setPassword] = useState("");
@@ -57,6 +59,9 @@ export default function AuthCallback() {
   };
   const cancel = () => { setUser(false); clearHash(); nav("/login", { replace: true }); };
 
+  // The proof goes along, so setting a new password with an emailed code connects Google as well.
+  const forgot = () => { setUser(false); clearHash(); nav("/forgot", { replace: true, state: { linkToken: link.token } }); };
+
   if (link) {
     return (
       <div className="min-h-screen flex items-center justify-center p-6 paper-grain">
@@ -68,7 +73,11 @@ export default function AuthCallback() {
           {err && <div className="text-sm text-[var(--coral)] mt-2" role="alert" data-testid="link-error">{err}</div>}
           <button data-testid="link-submit" disabled={busy} className="pill-btn btn-primary w-full mt-4">{busy ? "Please wait…" : "Connect and log in"}</button>
           <button type="button" onClick={cancel} className="pill-btn btn-ghost w-full mt-2">Cancel</button>
-          <p className="text-xs text-[var(--ink-soft)] mt-4">Didn't create this account? Someone else may have used your email address. Choose Cancel, and don't guess the password.</p>
+          {emailOn ? (
+            <p className="text-xs text-[var(--ink-soft)] mt-4">Forgot it, or didn't create this account? <button type="button" data-testid="link-forgot" onClick={forgot} className="font-semibold text-[var(--blue)]">Get a code by email</button> and set a new password. That signs out everyone else.</p>
+          ) : (
+            <p className="text-xs text-[var(--ink-soft)] mt-4">Didn't create this account? Someone else may have used your email address. Choose Cancel, and don't guess the password.</p>
+          )}
         </form>
       </div>
     );
