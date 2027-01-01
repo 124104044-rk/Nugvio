@@ -26,11 +26,12 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from pydantic import AfterValidator, BaseModel, Field, EmailStr, ConfigDict, field_validator
 
-from finance import (IST, rupees, categorize as rule_categorize, check_date, forecast_cashflow, local_day, next_due,
-                     simulate_debts as _simulate_debts, sip_instalments, tax_new_regime, tax_old_regime, TAX_YEAR_LABEL)
+from finance import (IST, match_emis, rupees, categorize as rule_categorize, check_date, forecast_cashflow, local_day, next_due,
+                     simulate_debts as _simulate_debts, sip_instalments, tax_new_regime, tax_old_regime,
+                     TAX_ASSUMPTIONS, TAX_YEAR_LABEL)
 from txn_import import MAX_MESSAGES, MAX_TEXT, parse_messages
 from security import (LOGIN_PASSWORD_MAX, PASSWORD_MIN, LoginLimiter, SecurityHeadersMiddleware,
                       check_new_password, client_ip, password_bytes)
@@ -179,6 +180,12 @@ def make_token(user_id: str, email: str, session_version: int = 0) -> str:
     }
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
 
+# Internal fields that never leave the server with a user record.
+USER_FIELDS = {"_id": 0, "password_hash": 0, "ops": 0, "done_ops": 0}
+# An account whose owner has confirmed deletion no longer exists for anyone, even while its records
+# are still being removed (see "ACCOUNT DELETION").
+LIVE = {"deleting": {"$exists": False}}
+
 async def _session_user(token: str):
     s = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
     if not s:
@@ -191,7 +198,7 @@ async def _session_user(token: str):
     if exp < now_utc():
         await db.user_sessions.delete_one({"session_token": token})
         return None
-    return await db.users.find_one({"id": s["user_id"]}, {"_id": 0, "password_hash": 0})
+    return await db.users.find_one({"id": s["user_id"], **LIVE}, USER_FIELDS)
 
 async def _user_from_token(token: str):
     """Resolve a JWT (or an OAuth session token) to a user. Returns (user, error_detail)."""
@@ -202,12 +209,39 @@ async def _user_from_token(token: str):
     except pyjwt.InvalidTokenError:
         u = await _session_user(token)
         return (u, None) if u else (None, "Invalid token")
-    user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
+    user = await db.users.find_one({"id": payload.get("sub"), **LIVE}, USER_FIELDS)
     if not user:
         return None, "User not found"
     if payload.get("sv", 0) != user.get("session_version", 0):
         return None, "You were signed out. Please log in again."
     return user, None
+
+# ---------- cookies ----------
+def _set_login_cookie(request: Request, response: Response, name: str, value: Optional[str]) -> None:
+    """Set (or, with value=None, clear) a login cookie.
+
+    Live site: always Secure, so the browser never sends it over plain http. session_token (Google)
+    also needs SameSite=None, because the website and the API are on different domains.
+    localhost: plain http, and the website and API count as one site, so Secure is left off (some
+    browsers would drop the cookie) and SameSite=Lax is enough."""
+    local = (request.url.hostname or "") in ("localhost", "127.0.0.1", "::1")
+    kind = {"httponly": True, "path": "/", "secure": not local,
+            "samesite": "none" if name == "session_token" and not local else "lax"}
+    if value is None:
+        response.delete_cookie(name, **kind)
+    else:
+        response.set_cookie(name, value, max_age=ACCESS_TTL_MIN * 60, **kind)
+
+async def _start_password_session(request: Request, response: Response, user: dict) -> str:
+    """Sign this browser in with a NugVio token, ending any Google session it still had. Otherwise
+    the old cookie could keep acting for a different person who used this browser before."""
+    old = request.cookies.get("session_token")
+    if old:
+        await db.user_sessions.delete_one({"session_token": old})
+        _set_login_cookie(request, response, "session_token", None)
+    token = make_token(user["id"], user["email"], user.get("session_version", 0))
+    _set_login_cookie(request, response, "access_token", token)
+    return token
 
 def allowed_origins() -> list:
     # Strip whitespace so "a.com , b.com" in the env var still matches exactly.
@@ -223,33 +257,47 @@ def _block_cross_site(request: Request) -> None:
     if origin and "*" not in allowed and origin not in allowed:
         raise HTTPException(403, "This request came from an unknown website and was blocked.")
 
-async def get_current_user(request: Request) -> dict:
+async def _authenticate(request: Request) -> dict:
+    """Who is making this request. One request can never be a mix of two people:
+    - An Authorization header decides alone. If it is invalid the answer is 401, never "whoever the
+      cookies belong to". (A stale cookie can't override a good header either.)
+    - With cookies only, a stale one is ignored, but two valid ones for different accounts are refused."""
     _block_cross_site(request)
-    st = request.cookies.get("session_token")
-    if st:
-        u = await _session_user(st)
-        if u:
-            return u
-    # Try every credential the client sent (cookie first, then Bearer header) so a
-    # stale/expired cookie can no longer mask a valid Authorization header.
-    candidates = []
-    cookie_tok = request.cookies.get("access_token")
-    if cookie_tok:
-        candidates.append(cookie_tok)
-    auth = request.headers.get("Authorization", "")
-    if auth.startswith("Bearer "):
-        bearer = auth[7:].strip()
-        if bearer and bearer not in candidates:
-            candidates.append(bearer)
-    if not candidates:
-        raise HTTPException(401, "Not authenticated")
-    detail = "Not authenticated"
-    for tok in candidates:
-        user, err = await _user_from_token(tok)
+    header = request.headers.get("Authorization", "").strip()
+    if header:
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise HTTPException(401, "Invalid token")
+        user, err = await _user_from_token(token.strip())
+        if not user:
+            raise HTTPException(401, err)
+        return user
+    users, detail = [], "Not authenticated"
+    session, access = request.cookies.get("session_token"), request.cookies.get("access_token")
+    if session:
+        user = await _session_user(session)
         if user:
-            return user
-        detail = err or detail
-    raise HTTPException(401, detail)
+            users.append(user)
+    if access:
+        user, err = await _user_from_token(access)
+        if user:
+            users.append(user)
+        else:
+            detail = err
+    if len({u["id"] for u in users}) > 1:
+        raise HTTPException(401, "This browser is signed in to two accounts. Please log in again.")
+    if not users:
+        raise HTTPException(401, detail)
+    return users[0]
+
+async def get_current_user(request: Request):
+    """Every signed-in route depends on this. The part after `yield` runs when the route has finished:
+    if the account was deleted meanwhile, anything this request saved is removed again."""
+    user = await _authenticate(request)
+    try:
+        yield user
+    finally:
+        await _purge_if_deleted(user["id"])
 
 # ------------------ MODELS ------------------
 class FiniteModel(BaseModel):
@@ -390,11 +438,17 @@ class RecurringIn(FiniteModel):
     next_due: DueDate
     active: bool = True
     type: Literal["expense", "income"] = "expense"   # income = salary, stipend, allowance...
+    debt_id: Optional[str] = Field(default=None, max_length=64)   # the debt this EMI pays, if the user says so
 
 class RecurringUpdate(FiniteModel):
     active: Optional[bool] = None
     amount: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
     next_due: Optional[DueDate] = None
+    debt_id: Optional[str] = Field(default=None, max_length=64)   # "" removes the link
+
+class RecurringPostIn(BaseModel):
+    # The due date the user saw when they tapped. Sending it makes a repeat of the same tap harmless.
+    due: Optional[str] = Field(default=None, max_length=40)
 
 class HoldingIn(FiniteModel):
     name: Name
@@ -432,10 +486,19 @@ class GoalAutopilotIn(FiniteModel):
     linked_sip_id: Optional[str] = None
 
 # ------------------ AUTH ------------------
+async def _find_by_email(email: str) -> Optional[dict]:
+    """The full user record, or None. A half-deleted account is finished off first, so its owner can
+    use the email again."""
+    u = await db.users.find_one({"email": email})
+    if u and u.get("deleting"):
+        await _finish_deletion(u["id"])
+        return None
+    return u
+
 @api.post("/auth/register")
-async def register(body: RegisterIn, response: Response):
+async def register(body: RegisterIn, request: Request, response: Response):
     email = body.email.lower().strip()
-    if await db.users.find_one({"email": email}):
+    if await _find_by_email(email):
         raise HTTPException(400, "Email already registered")
     uid = new_id()
     doc = {
@@ -451,8 +514,7 @@ async def register(body: RegisterIn, response: Response):
         await db.users.insert_one(doc)
     except DuplicateKeyError:   # two sign-ups for one email at the same moment
         raise HTTPException(400, "Email already registered")
-    token = make_token(uid, email)
-    response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=ACCESS_TTL_MIN * 60, path="/")
+    token = await _start_password_session(request, response, doc)
     return {"id": uid, "email": email, "name": doc["name"], "nug_points": 100, "token": token}
 
 login_limiter = LoginLimiter()
@@ -462,27 +524,36 @@ def _too_many_logins(wait: int) -> HTTPException:
     return HTTPException(429, f"Too many failed login attempts. Please try again in {mins} minute{'s' if mins != 1 else ''}.",
                          headers={"Retry-After": str(wait)})
 
-@api.post("/auth/login")
-async def login(body: LoginIn, request: Request, response: Response):
-    email = body.email.lower().strip()
-    ip = client_ip(request.headers.get("x-forwarded-for", ""), request.client.host if request.client else None)
+def _request_ip(request: Request) -> str:
+    # getlist: a visitor's own X-Forwarded-For line must not hide the one our proxy added.
+    return client_ip(",".join(request.headers.getlist("x-forwarded-for")), request.client.host if request.client else None)
+
+async def _password_login(email: str, password: str, request: Request) -> Optional[dict]:
+    """The user if the password is right, else None. Counts failures towards the login limit."""
+    ip = _request_ip(request)
     wait = login_limiter.retry_after(email, ip)
     if wait:
         raise _too_many_logins(wait)
     attempt = login_limiter.begin(email, ip)
     try:
-        u = await db.users.find_one({"email": email})
+        u = await _find_by_email(email)
         # bcrypt is slow on purpose; a thread keeps other users' requests moving meanwhile.
-        ok = await asyncio.to_thread(verify_pw, body.password, (u or {}).get("password_hash"))
+        ok = await asyncio.to_thread(verify_pw, password, (u or {}).get("password_hash"))
     except BaseException:
         login_limiter.cancel(email, ip, attempt)
         raise
     if not u or not ok:
+        return None
+    login_limiter.succeed(email, ip, attempt)
+    return u
+
+@api.post("/auth/login")
+async def login(body: LoginIn, request: Request, response: Response):
+    u = await _password_login(body.email.lower().strip(), body.password, request)
+    if not u:
         # Same answer for unknown email, wrong password and Google-only accounts.
         raise HTTPException(401, "Invalid credentials")
-    login_limiter.succeed(email, ip, attempt)
-    token = make_token(u["id"], email, u.get("session_version", 0))
-    response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=ACCESS_TTL_MIN * 60, path="/")
+    token = await _start_password_session(request, response, u)
     return {"id": u["id"], "email": u["email"], "name": u["name"], "nug_points": u.get("nug_points", 0), "token": token}
 
 @api.post("/auth/logout")
@@ -490,15 +561,29 @@ async def logout(request: Request, response: Response):
     st = request.cookies.get("session_token")
     if st:
         await db.user_sessions.delete_one({"session_token": st})
-    response.delete_cookie("access_token", path="/")
-    response.delete_cookie("session_token", path="/", secure=True, samesite="none")
+    _set_login_cookie(request, response, "access_token", None)
+    _set_login_cookie(request, response, "session_token", None)
     return {"ok": True}
+
+# ---------- Google ----------
+# Anyone can register an email address without owning it, so a password account proves nothing about
+# the email. If Google sign-in simply opened "the account with this email", a stranger who registered
+# your address first would share your account. So a password account opens with Google only after its
+# password has been entered once, together with a Google sign-in for the same email. Only a person who
+# has both can do that. Accounts created by Google sign-in have no password and work as before.
+LINK_MINUTES = 10
+
+def _link_token(user: dict) -> str:
+    """Proof, kept by the browser for a few minutes, that Google confirmed this email. It is useless
+    as a login: "aud" makes _user_from_token refuse it."""
+    return pyjwt.encode({"aud": "google-link", "uid": user["id"], "email": user["email"],
+                         "exp": now_utc() + timedelta(minutes=LINK_MINUTES)}, JWT_SECRET, algorithm=JWT_ALGO)
 
 class GoogleSessionIn(BaseModel):
     session_id: str = Field(min_length=1, max_length=2048)
 
 @api.post("/auth/google/session")
-async def google_session(body: GoogleSessionIn, response: Response):
+async def google_session(body: GoogleSessionIn, request: Request, response: Response):
     # Exchange session_id with Emergent Auth (must happen server-side)
     try:
         async with httpx.AsyncClient() as client:
@@ -518,7 +603,9 @@ async def google_session(body: GoogleSessionIn, response: Response):
     except (ValueError, KeyError, TypeError, AttributeError):
         logging.warning("Google sign-in: unexpected provider response")
         raise HTTPException(503, "Google sign-in isn't responding right now. Please try again in a moment.")
-    u = await db.users.find_one({"email": email}, {"_id": 0, "password_hash": 0})
+    if data.get("email_verified", data.get("verified_email", True)) is False:
+        raise HTTPException(401, "Google hasn't verified this email address, so it can't be used to sign in.")
+    u = await _find_by_email(email)
     if not u:
         u = {
             "id": new_id(),
@@ -532,18 +619,43 @@ async def google_session(body: GoogleSessionIn, response: Response):
         }
         try:
             await db.users.insert_one(dict(u))
-        except DuplicateKeyError:   # the same person signed in twice at the same moment
-            u = await db.users.find_one({"email": email}, {"_id": 0, "password_hash": 0})
-    elif data.get("picture") and not u.get("picture"):
+        except DuplicateKeyError:
+            # Created a moment ago by another sign-in, or by a password sign-up: the check below decides.
+            u = await _find_by_email(email)
+            if not u:
+                raise HTTPException(503, "Please try signing in again.")
+    if u.get("password_hash") and not u.get("google_linked_at"):
+        return JSONResponse(status_code=409, content={
+            "detail": "This email already has a NugVio password. Enter it once to connect Google sign-in.",
+            "link_token": _link_token(u)})
+    if data.get("picture") and not u.get("picture"):
         await db.users.update_one({"id": u["id"]}, {"$set": {"picture": data["picture"]}})
     await db.user_sessions.insert_one({
         "id": new_id(), "user_id": u["id"], "session_token": session_token,
         "expires_at": (now_utc() + timedelta(days=7)).isoformat(), "created_at": now_iso(),
     })
-    response.set_cookie("session_token", session_token, httponly=True, secure=True,
-                        samesite="none", max_age=7 * 24 * 3600, path="/")
-    u.pop("_id", None)
-    return u
+    _set_login_cookie(request, response, "access_token", None)   # it may belong to another account
+    _set_login_cookie(request, response, "session_token", session_token)
+    return {k: v for k, v in u.items() if k not in USER_FIELDS}
+
+class GoogleLinkIn(BaseModel):
+    link_token: str = Field(min_length=1, max_length=2048)
+    password: str = Field(max_length=LOGIN_PASSWORD_MAX)
+
+@api.post("/auth/google/link")
+async def google_link(body: GoogleLinkIn, request: Request, response: Response):
+    """Connect Google to a password account: needs the proof from /auth/google/session and the password."""
+    try:
+        proof = pyjwt.decode(body.link_token, JWT_SECRET, algorithms=[JWT_ALGO], audience="google-link")
+    except pyjwt.InvalidTokenError:
+        raise HTTPException(400, "This took too long. Please choose Continue with Google again.")
+    u = await _password_login(proof["email"], body.password, request)
+    if not u or u["id"] != proof["uid"]:
+        raise HTTPException(401, "That isn't the password for this account.")
+    _not_for_demo(u)
+    await db.users.update_one({"id": u["id"]}, {"$set": {"google_linked_at": now_iso()}})
+    token = await _start_password_session(request, response, u)
+    return {"id": u["id"], "email": u["email"], "name": u["name"], "nug_points": u.get("nug_points", 0), "token": token}
 
 @api.get("/auth/me")
 async def me(user: dict = Depends(get_current_user)):
@@ -557,13 +669,70 @@ async def update_me(body: MeUpdate, user: dict = Depends(get_current_user)):
         updates["name"] = updates["name"].strip()
     if updates:
         await db.users.update_one({"id": user["id"]}, {"$set": updates})
-    return await db.users.find_one({"id": user["id"]}, {"_id": 0, "password_hash": 0})
+    return await db.users.find_one({"id": user["id"]}, USER_FIELDS)
 
 # ------------------ ACCOUNT: password, sessions, export, deletion ------------------
 # Every collection that holds a user's records. Add new ones here so export and deletion stay complete.
 USER_COLLECTIONS = ["expenses", "budgets", "goals", "contributions", "debts", "debt_payments", "recurring",
                     "holdings", "sips", "assets", "coach_messages", "lesson_progress", "nug_events",
                     "health_snapshots"]
+
+# Not a user's own records. Everything else in the database is checked for the user's id.
+INTERNAL_COLLECTIONS = {"users", "deleted_accounts"}
+
+async def _user_data_collections() -> list:
+    """Every collection that may hold this app's user records, including ones no current code uses
+    (an older note mentions "checkins"), so nothing is missed by export or deletion."""
+    names = set(await db.list_collection_names()) | set(USER_COLLECTIONS) | {"user_sessions"}
+    return sorted(n for n in names - INTERNAL_COLLECTIONS if not n.startswith("system."))
+
+# ---------- ACCOUNT DELETION ----------
+# 1. Mark the user record "deleting". From that moment every login and token for it is refused.
+# 2. Note the user's random id in deleted_accounts (no email or name), so leftovers can be found later.
+# 3. Remove the records, then the user, then look once more.
+# A request that was already running can still save something after step 3. get_current_user checks for
+# that when each request ends. If the server stops at any point, the next start finishes the job.
+DELETION_RECHECK_SECONDS = 150      # longer than the longest request (the Coach's time limit)
+_background: set = set()            # asyncio keeps only weak references to running tasks
+
+async def _purge_records(uid: str) -> None:
+    for name in await _user_data_collections():
+        await db[name].delete_many({"user_id": uid})
+
+async def _finish_deletion(uid: str) -> None:
+    """Remove everything for an account already marked "deleting". Safe to repeat at any time."""
+    await db.deleted_accounts.update_one({"_id": uid}, {"$setOnInsert": {"requested_at": now_iso(), "finished_at": None}}, upsert=True)
+    await _purge_records(uid)
+    await db.users.delete_one({"id": uid})
+    await _purge_records(uid)
+    await db.deleted_accounts.update_one({"_id": uid}, {"$set": {"finished_at": now_iso()}})
+
+async def _purge_if_deleted(uid: str) -> None:
+    try:
+        if not await db.users.find_one({"id": uid, **LIVE}, {"_id": 1}):
+            await _purge_records(uid)
+    except Exception as e:      # the repeat check after deletion and at startup covers this
+        logging.warning("Could not check for leftovers of a deleted account (%s)", type(e).__name__)
+
+async def _sweep_deletions() -> None:
+    """Finish interrupted deletions, and check the ones from the last day again."""
+    try:
+        async for u in db.users.find({"deleting": {"$exists": True}}, {"id": 1}):
+            await _finish_deletion(u["id"])
+        since = (now_utc() - timedelta(days=1)).isoformat()
+        async for d in db.deleted_accounts.find({"$or": [{"finished_at": None}, {"requested_at": {"$gte": since}}]}):
+            await _finish_deletion(d["_id"])
+    except Exception as e:
+        logging.error("Account deletion clean-up failed, will retry at the next start (%s)", type(e).__name__)
+
+def _in_background(coro) -> None:
+    task = asyncio.ensure_future(coro)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+async def _recheck_deletions() -> None:
+    await asyncio.sleep(DELETION_RECHECK_SECONDS)
+    await _sweep_deletions()
 
 def is_demo(user: dict) -> bool:
     return (user.get("email") or "").lower() == os.environ.get("ADMIN_EMAIL", "demo@nugvio.in").lower()
@@ -574,7 +743,7 @@ def _not_for_demo(user: dict) -> None:
 
 async def _confirm_password(user: dict, password: str, request: Request) -> None:
     """Re-check the password before a sensitive change, with the same guess limit as login."""
-    ip = client_ip(request.headers.get("x-forwarded-for", ""), request.client.host if request.client else None)
+    ip = _request_ip(request)
     wait = login_limiter.retry_after(user["email"], ip)
     if wait:
         raise _too_many_logins(wait)
@@ -586,12 +755,14 @@ async def _confirm_password(user: dict, password: str, request: Request) -> None
 
 async def _end_other_sessions(user: dict, request: Request, response: Response, extra: Optional[dict] = None) -> dict:
     """Invalidate every token and Google session except the one making this request."""
-    u = await db.users.find_one_and_update({"id": user["id"]}, {"$inc": {"session_version": 1}, **({"$set": extra} if extra else {})},
+    u = await db.users.find_one_and_update({"id": user["id"], **LIVE}, {"$inc": {"session_version": 1}, **({"$set": extra} if extra else {})},
                                            return_document=ReturnDocument.AFTER)
+    if not u:
+        raise HTTPException(401, "User not found")
     current = request.cookies.get("session_token")
     await db.user_sessions.delete_many({"user_id": user["id"], "session_token": {"$ne": current}})
     token = make_token(user["id"], user["email"], u["session_version"])
-    response.set_cookie("access_token", token, httponly=True, samesite="lax", max_age=ACCESS_TTL_MIN * 60, path="/")
+    _set_login_cookie(request, response, "access_token", token)
     return {"ok": True, "token": token}
 
 class PasswordChangeIn(BaseModel):
@@ -620,8 +791,13 @@ async def logout_others(request: Request, response: Response, user: dict = Depen
 @api.get("/account/export")
 async def export_account(user: dict = Depends(get_current_user)):
     """Everything NugVio stores about this user. Password hash and session tokens are left out."""
-    data = {name: await db[name].find({"user_id": user["id"]}, {"_id": 0, "user_id": 0}).to_list(None)
-            for name in USER_COLLECTIONS}
+    await _recover_ops(user["id"])
+    data = {}
+    for name in await _user_data_collections():
+        if name != "user_sessions":
+            data[name] = await db[name].find({"user_id": user["id"]}, {"_id": 0, "user_id": 0, "ops": 0}).to_list(None)
+            if name not in USER_COLLECTIONS:     # an old collection: it may hold types JSON doesn't have
+                data[name] = json.loads(json.dumps(data[name], default=str))
     profile = {k: v for k, v in user.items() if k not in ("password_hash", "session_version")}
     _require_finite(data, profile)
     return {"app": "NugVio", "exported_at": now_iso(), "profile": profile, "data": data}
@@ -636,13 +812,18 @@ async def delete_account(body: DeleteAccountIn, request: Request, response: Resp
     _not_for_demo(user)
     if await db.users.find_one({"id": user["id"], "password_hash": {"$exists": True}}, {"_id": 1}):
         await _confirm_password(user, body.password, request)
-    # The user record goes last: if something fails midway they can still log in and try again.
-    for name in USER_COLLECTIONS + ["user_sessions"]:
-        await db[name].delete_many({"user_id": user["id"]})
-    await db.users.delete_one({"id": user["id"]})
-    response.delete_cookie("access_token", path="/")
-    response.delete_cookie("session_token", path="/", secure=True, samesite="none")
-    return {"ok": True}
+    await db.users.update_one({"id": user["id"]}, {"$set": {"deleting": now_iso()}})
+    # The decision is saved and the account is closed. Errors from here on only delay the clean-up.
+    complete = True
+    try:
+        await _finish_deletion(user["id"])
+    except Exception as e:
+        logging.error("Account deletion interrupted, will be finished later (%s)", type(e).__name__)
+        complete = False
+    _in_background(_recheck_deletions())
+    _set_login_cookie(request, response, "access_token", None)
+    _set_login_cookie(request, response, "session_token", None)
+    return {"ok": True, "complete": complete}
 
 @api.get("/setup-status")
 async def setup_status(user: dict = Depends(get_current_user)):
@@ -813,10 +994,49 @@ async def del_budget(category: str, user: dict = Depends(get_current_user)):
     await db.budgets.delete_one({"user_id": user["id"], "category": category})
     return {"ok": True}
 
+# ------------------ FOLLOW-UP STEPS THAT CAN'T GET LOST ------------------
+# Adding ₹500 to a goal changes the goal, the points, the points history and the contribution list: four
+# separate saves, and the server could stop between them. So the first save also stores a to-do note
+# ("op") inside the same record, in the same step. The rest follow from the note, and the note is
+# removed when they are done. A note left behind is finished later. Each step can be repeated without
+# counting twice, because it is tied to the note's id.
+def _op(user_id: str, points: int, event: Optional[dict] = None, record: Optional[tuple] = None) -> dict:
+    """points: still to be added. event: a line for the points history. record: (collection, document)."""
+    oid = new_id()
+    base = {"id": oid, "user_id": user_id, "at": now_iso()}
+    return {"id": oid, "user_id": user_id, "points": points, "event": {**base, **event} if event else None,
+            "record": {"collection": record[0], "doc": {**base, **record[1]}} if record else None}
+
+async def _finish_op(collection: str, owner: dict, op: dict) -> None:
+    try:
+        saves = [(op["record"]["collection"], op["record"]["doc"])] if op.get("record") else []
+        saves += [("nug_events", op["event"])] if op.get("event") else []
+        for name, doc in saves:
+            try:
+                await db[name].update_one({"_id": op["id"]}, {"$setOnInsert": doc}, upsert=True)
+            except DuplicateKeyError:
+                pass    # another request is finishing the same note
+        if op["points"]:
+            await db.users.update_one({"id": op["user_id"], "done_ops": {"$ne": op["id"]}},
+                                      {"$inc": {"nug_points": op["points"]},
+                                       "$push": {"done_ops": {"$each": [op["id"]], "$slice": -200}}})
+        await db[collection].update_one(owner, {"$pull": {"ops": {"id": op["id"]}}})
+    except (PyMongoError, OSError) as e:
+        # The money itself is saved. Reporting a failure would make the user do it again.
+        logging.error("A follow-up step failed and will be finished later (%s)", type(e).__name__)
+
+async def _recover_ops(uid: Optional[str] = None) -> None:
+    """Finish notes left by an interrupted request: for one user, or for everyone at startup."""
+    for name, key in (("users", "id"), ("goals", "user_id"), ("debts", "user_id"), ("lesson_progress", "user_id")):
+        async for d in db[name].find({**({key: uid} if uid else {}), "ops.0": {"$exists": True}}):
+            for op in d["ops"]:
+                await _finish_op(name, {"_id": d["_id"]}, op)
+
 # ------------------ GOALS ------------------
 @api.get("/goals")
 async def list_goals(user: dict = Depends(get_current_user)):
-    return await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
+    await _recover_ops(user["id"])
+    return await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(100)
 
 @api.post("/goals")
 async def add_goal(body: GoalIn, user: dict = Depends(get_current_user)):
@@ -839,35 +1059,30 @@ async def contribute(gid: str, body: GoalContribute, user: dict = Depends(get_cu
     g = await db.goals.find_one({"id": gid, "user_id": user["id"]})
     if not g:
         raise HTTPException(404, "Goal not found")
+    pts = int(body.amount // 100)      # reward NugPoints for saving
+    op = _op(user["id"], pts,
+             {"kind": "goal_contribution", "points": pts, "note": f"Contributed {rupees(body.amount)} to {g['title']}"} if pts else None,
+             ("contributions", {"goal_id": gid, "goal_title": g["title"], "amount": body.amount}))
     # $inc adds inside the database, so two contributions at once are both kept.
-    g = await db.goals.find_one_and_update({"id": gid, "user_id": user["id"]}, {"$inc": {"saved_amount": body.amount}},
+    g = await db.goals.find_one_and_update({"id": gid, "user_id": user["id"]},
+                                           {"$inc": {"saved_amount": body.amount}, "$push": {"ops": op}},
                                            return_document=ReturnDocument.AFTER)
     if not g:
         raise HTTPException(404, "Goal not found")
-    new_saved = round(g["saved_amount"], 2)
-    # reward NugPoints for saving
-    pts = int(body.amount // 100)
-    if pts > 0:
-        await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": pts}})
-        await db.nug_events.insert_one({
-            "id": new_id(), "user_id": user["id"], "kind": "goal_contribution",
-            "points": pts, "note": f"Contributed {rupees(body.amount)} to {g['title']}", "at": now_iso()
-        })
-    await db.contributions.insert_one({
-        "id": new_id(), "user_id": user["id"], "goal_id": gid,
-        "goal_title": g["title"], "amount": body.amount, "at": now_iso()
-    })
-    return {"saved_amount": new_saved, "earned_points": pts}
+    await _finish_op("goals", {"id": gid, "user_id": user["id"]}, op)
+    return {"saved_amount": round(g["saved_amount"], 2), "earned_points": pts}
 
 @api.delete("/goals/{gid}")
 async def del_goal(gid: str, user: dict = Depends(get_current_user)):
+    await _recover_ops(user["id"])
     await db.goals.delete_one({"id": gid, "user_id": user["id"]})
     return {"ok": True}
 
 # ------------------ DEBTS ------------------
 @api.get("/debts")
 async def list_debts(user: dict = Depends(get_current_user)):
-    return await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    await _recover_ops(user["id"])
+    return await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
 
 @api.post("/debts")
 async def add_debt(body: DebtIn, user: dict = Depends(get_current_user)):
@@ -878,13 +1093,14 @@ async def add_debt(body: DebtIn, user: dict = Depends(get_current_user)):
 
 @api.delete("/debts/{did}")
 async def del_debt(did: str, user: dict = Depends(get_current_user)):
+    await _recover_ops(user["id"])
     await db.debts.delete_one({"id": did, "user_id": user["id"]})
     return {"ok": True}
 
 @api.get("/debts/strategy")
 async def debt_strategy(user: dict = Depends(get_current_user), method: str = "avalanche",
                         extra_payment: float = Query(0.0, ge=0, le=MAX_RUPEES)):
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     return _simulate_debts(debts, method, extra_payment)
 
 class DebtPayIn(FiniteModel):
@@ -892,34 +1108,31 @@ class DebtPayIn(FiniteModel):
 
 @api.post("/debts/{did}/pay")
 async def pay_debt(did: str, body: DebtPayIn, user: dict = Depends(get_current_user)):
-    d = await db.debts.find_one({"id": did, "user_id": user["id"]}, {"_id": 0})
+    d = await db.debts.find_one({"id": did, "user_id": user["id"]}, {"_id": 0, "ops": 0})
     if not d:
         raise HTTPException(404, "Debt not found")
     if d["balance"] <= 0:
         raise HTTPException(400, "This debt is already paid off")
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     before = _simulate_debts(debts)
     pay = round(min(body.amount, d["balance"]), 2)
     new_bal = round(d["balance"] - pay, 2)
-    # Only if the balance is still what we read: a double-tap can't be applied to a stale balance.
-    done = await db.debts.update_one({"id": did, "user_id": user["id"], "balance": d["balance"]},
-                                     {"$set": {"balance": new_bal}})
-    if not done.matched_count:
-        raise HTTPException(409, "This debt was just updated. Please check the new balance and try again.")
     after = _simulate_debts([{**x, "balance": new_bal if x["id"] == did else x["balance"]} for x in debts])
     # Unknown (0) while the current payments would never clear the debts.
     known = before["payable"] and after["payable"]
     months_saved = max(0, before["months"] - after["months"]) if known else 0
     interest_saved = max(0.0, round(before["total_interest"] - after["total_interest"], 2)) if known else 0.0
     pts = int(pay // 100)
-    if pts > 0:
-        await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": pts}})
-        await db.nug_events.insert_one({
-            "id": new_id(), "user_id": user["id"], "kind": "debt_payment",
-            "points": pts, "note": f"Paid {rupees(pay)} extra on {d['name']}", "at": now_iso()})
-    await db.debt_payments.insert_one({
-        "id": new_id(), "user_id": user["id"], "debt_id": did, "debt_name": d["name"],
-        "amount": pay, "interest_saved": interest_saved, "months_saved": months_saved, "at": now_iso()})
+    op = _op(user["id"], pts,
+             {"kind": "debt_payment", "points": pts, "note": f"Paid {rupees(pay)} extra on {d['name']}"} if pts else None,
+             ("debt_payments", {"debt_id": did, "debt_name": d["name"], "amount": pay,
+                                "interest_saved": interest_saved, "months_saved": months_saved}))
+    # Only if the balance is still what we read: a double-tap can't be applied to a stale balance.
+    done = await db.debts.update_one({"id": did, "user_id": user["id"], "balance": d["balance"]},
+                                     {"$set": {"balance": new_bal}, "$push": {"ops": op}})
+    if not done.matched_count:
+        raise HTTPException(409, "This debt was just updated. Please check the new balance and try again.")
+    await _finish_op("debts", {"id": did, "user_id": user["id"]}, op)
     return {
         "paid": pay, "new_balance": new_bal, "paid_off": new_bal <= 0,
         "months_saved": months_saved, "interest_saved": interest_saved, "earned_points": pts,
@@ -957,8 +1170,8 @@ async def _health_data(user: dict):
     ym, _ = month_keys()
     exps = await load_transactions(user["id"], month_start())
     sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
 
     month_spend = sum(e["amount"] for e in exps if month_of(e) == ym)
@@ -1054,8 +1267,8 @@ async def nudges(user: dict = Depends(get_current_user)):
     ym, _ = month_keys()
     exps = await load_transactions(user["id"], month_start())
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     out = []
     # budget breaches
     for b in budgets:
@@ -1153,21 +1366,31 @@ def _advance_date(r: dict, current: str) -> str:
     day = local_day(current) or today_ist()
     return next_due(day, r["frequency"], r.get("due_day")).isoformat()
 
-def _recurring_txn(r: dict, when: str) -> dict:
-    return {
-        "id": new_id(), "user_id": r["user_id"],
-        "description": r["name"] + " (recurring)", "amount": float(r["amount"]), "category": r["category"],
+async def _post_cycle(r: dict, due: str, when: str) -> tuple:
+    """Save the transaction for one due date, then move the item to its next date.
+
+    The transaction goes first and carries a key made from the item and the due date, which can exist
+    only once per user. So if anything fails between the two steps, the due date is unchanged and the
+    next try finds the transaction already there and only moves the date: never missing, never twice.
+    Returns (transaction, True if it was new, next due date or None if someone else moved it)."""
+    mine = {"user_id": r["user_id"], "cycle_key": f"{r['id']}:{due[:10]}"}
+    txn = {
+        "id": new_id(), "description": r["name"] + " (recurring)", "amount": float(r["amount"]), "category": r["category"],
         "type": "income" if r.get("type") == "income" else "expense",
         "date": when, "recurring_id": r["id"], "created_at": now_iso(),
     }
+    try:
+        created = (await db.expenses.update_one(mine, {"$setOnInsert": txn}, upsert=True)).upserted_id is not None
+    except DuplicateKeyError:    # the same cycle was saved by another request at this moment
+        created = False
+    new_due = _advance_date(r, due)
+    moved = await db.recurring.update_one({"id": r["id"], "user_id": r["user_id"], "next_due": due},
+                                          {"$set": {"next_due": new_due, "last_posted": now_iso()}})
+    return await db.expenses.find_one(mine, {"_id": 0}), created, new_due if moved.modified_count else None
 
-async def _claim_cycle(r: dict, current: str) -> Optional[str]:
-    """Move the item to its next due date, only if it is still due on `current`. Whoever wins this
-    step posts the transaction, so a double-tap or two open tabs can't post the same bill twice."""
-    new_due = _advance_date(r, current)
-    res = await db.recurring.update_one({"id": r["id"], "user_id": r["user_id"], "next_due": current},
-                                        {"$set": {"next_due": new_due, "last_posted": now_iso()}})
-    return new_due if res.modified_count else None
+async def _check_debt(debt_id: Optional[str], user: dict) -> None:
+    if debt_id and not await db.debts.find_one({"id": debt_id, "user_id": user["id"]}, {"_id": 1}):
+        raise HTTPException(404, "Debt not found")
 
 @api.get("/recurring")
 async def list_recurring(user: dict = Depends(get_current_user)):
@@ -1189,6 +1412,7 @@ async def list_recurring(user: dict = Depends(get_current_user)):
 
 @api.post("/recurring")
 async def add_recurring(body: RecurringIn, user: dict = Depends(get_current_user)):
+    await _check_debt(body.debt_id, user)
     doc = {
         "id": new_id(),
         "user_id": user["id"],
@@ -1201,6 +1425,7 @@ async def add_recurring(body: RecurringIn, user: dict = Depends(get_current_user
         "due_day": local_day(body.next_due).day,   # so "31st" survives short months
         "active": body.active,
         "created_at": now_iso(),
+        **({"debt_id": body.debt_id} if body.debt_id else {}),
     }
     await db.recurring.insert_one(doc)
     doc.pop("_id", None)
@@ -1213,6 +1438,7 @@ async def update_recurring(rid: str, body: RecurringUpdate, user: dict = Depends
         return {"ok": True}
     if "next_due" in updates:
         updates["due_day"] = local_day(updates["next_due"]).day
+    await _check_debt(updates.get("debt_id"), user)
     await db.recurring.update_one({"id": rid, "user_id": user["id"]}, {"$set": updates})
     return {"ok": True}
 
@@ -1222,35 +1448,33 @@ async def del_recurring(rid: str, user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 @api.post("/recurring/{rid}/post")
-async def post_recurring(rid: str, user: dict = Depends(get_current_user)):
-    """Materialize a recurring txn as an expense and advance next_due."""
+async def post_recurring(rid: str, body: Optional[RecurringPostIn] = None, user: dict = Depends(get_current_user)):
+    """Add the current cycle to transactions and move next_due on."""
     r = await db.recurring.find_one({"id": rid, "user_id": user["id"]}, {"_id": 0})
     if not r:
         raise HTTPException(404, "Recurring not found")
-    new_due = await _claim_cycle(r, r["next_due"])
-    if not new_due:
-        raise HTTPException(409, "This was just posted. Refresh to see it in your transactions.")
-    exp = _recurring_txn(r, now_local_iso())
-    await db.expenses.insert_one(exp)
-    exp.pop("_id", None)
-    return {"expense": exp, "next_due": new_due}
+    due = body.due if body and body.due else r["next_due"]
+    if due[:10] != r["next_due"][:10]:
+        # The item has moved on since. If this cycle was posted (a retry, a second tap), say so.
+        old = await db.expenses.find_one({"user_id": user["id"], "cycle_key": f"{rid}:{due[:10]}"}, {"_id": 0})
+        if not old:
+            raise HTTPException(409, "This item has changed. Refresh to see its current due date.")
+        return {"expense": old, "next_due": r["next_due"], "already_posted": True}
+    exp, created, new_due = await _post_cycle(r, r["next_due"], now_local_iso())
+    return {"expense": exp, "next_due": new_due or _advance_date(r, r["next_due"]), "already_posted": not created}
 
 @api.post("/recurring/run-due")
 async def run_due(user: dict = Depends(get_current_user)):
-    """Post all due recurring transactions in one shot."""
+    """Post all due recurring transactions in one shot. If it stops halfway, running it again continues."""
     today = today_ist().isoformat()
     due = await db.recurring.find({"user_id": user["id"], "active": True, "next_due": {"$lte": today}}, {"_id": 0}).to_list(100)
     posted = 0
     for r in due:
         # roll forward until next_due > today (handles missed cycles)
         current_due = r["next_due"]
-        while current_due <= today and posted < 1000:
-            new_due = await _claim_cycle(r, current_due)
-            if not new_due:
-                break    # another request is posting this item
-            await db.expenses.insert_one(_recurring_txn(r, current_due[:10]))
-            posted += 1
-            current_due = new_due
+        while current_due and current_due <= today and posted < 1000:
+            _, created, current_due = await _post_cycle(r, current_due, current_due[:10])   # None: another request took over
+            posted += created
     return {"posted": posted}
 
 # ------------------ INVESTMENTS ------------------
@@ -1390,14 +1614,17 @@ async def projection(user: dict = Depends(get_current_user), years: int = Query(
 async def cashflow_predict(user: dict = Depends(get_current_user)):
     """30-day forecast from the user's own records (see finance.forecast_cashflow)."""
     uid, today = user["id"], today_ist()
-    spending = await load_transactions(uid, today - timedelta(days=29))
+    rows = await load_transactions(uid, today - timedelta(days=29), income=True)
+    spending = [e for e in rows if e.get("type") != "income"]
+    received = [e["amount"] for e in rows if e.get("type") == "income" and e["day"] <= today]
     recurring = await db.recurring.find({"user_id": uid, "active": True}, {"_id": 0}).to_list(200)
-    debts = await db.debts.find({"user_id": uid}, {"_id": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": uid}, {"_id": 0, "ops": 0}).to_list(50)
     assets = await db.assets.find({"user_id": uid}, {"_id": 0}).to_list(100)
     money = [a["value"] for a in assets if a.get("kind") in ("Bank", "Cash", "Savings")]
-    _require_finite([e["amount"] for e in spending], money, [r["amount"] for r in recurring],
+    _require_finite([e["amount"] for e in spending], received, money, [r["amount"] for r in recurring],
                     [(d["balance"], d.get("min_payment") or 0) for d in debts])
-    result = forecast_cashflow(today, sum(money) if money else None, spending, recurring, debts)
+    result = forecast_cashflow(today, sum(money) if money else None, spending, recurring, debts,
+                               confirmed_income=sum(received))
     _require_finite(result)
     return result
 
@@ -1413,23 +1640,23 @@ REWARDS_CATALOG = [
 
 @api.get("/rewards")
 async def get_rewards(user: dict = Depends(get_current_user)):
+    await _recover_ops(user["id"])
+    me_now = await db.users.find_one({"id": user["id"]}, {"nug_points": 1}) or {}
     events = await db.nug_events.find({"user_id": user["id"]}, {"_id": 0}).sort("at", -1).to_list(20)
-    return {"points": user.get("nug_points", 0), "catalog": REWARDS_CATALOG, "history": events}
+    return {"points": me_now.get("nug_points", 0), "catalog": REWARDS_CATALOG, "history": events}
 
 @api.post("/rewards/redeem/{reward_id}")
 async def redeem(reward_id: str, user: dict = Depends(get_current_user)):
     reward = next((r for r in REWARDS_CATALOG if r["id"] == reward_id), None)
     if not reward:
         raise HTTPException(404, "Reward not found")
+    op = _op(user["id"], 0, {"kind": "redemption", "points": -reward["points"], "note": f"Redeemed {reward['title']}"})
     # Check and deduct in one database step, so two taps can't spend the same points.
     paid = await db.users.update_one({"id": user["id"], "nug_points": {"$gte": reward["points"]}},
-                                     {"$inc": {"nug_points": -reward["points"]}})
+                                     {"$inc": {"nug_points": -reward["points"]}, "$push": {"ops": op}})
     if not paid.modified_count:
         raise HTTPException(400, "Not enough NugPoints")
-    await db.nug_events.insert_one({
-        "id": new_id(), "user_id": user["id"], "kind": "redemption",
-        "points": -reward["points"], "note": f"Redeemed {reward['title']}", "at": now_iso()
-    })
+    await _finish_op("users", {"id": user["id"]}, op)
     return {"ok": True, "reward": reward}
 
 # ------------------ LEARN (Literacy) ------------------
@@ -1456,7 +1683,7 @@ LESSONS = [
 
 @api.get("/lessons")
 async def list_lessons(user: dict = Depends(get_current_user)):
-    progress = await db.lesson_progress.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
+    progress = await db.lesson_progress.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(100)
     done_map = {p["lesson_id"]: p for p in progress}
     out = []
     total_xp = 0
@@ -1472,17 +1699,14 @@ async def complete_lesson(body: LessonCompleteIn, user: dict = Depends(get_curre
     lesson = next((l for l in LESSONS if l["id"] == body.lesson_id), None)
     if not lesson:
         raise HTTPException(404, "Lesson not found")
+    pts = lesson["xp"] + (10 if body.score >= 80 else 0)
+    op = _op(user["id"], pts, {"kind": "lesson", "points": pts, "note": f"Completed lesson: {lesson['title']}"})
+    mine = {"user_id": user["id"], "lesson_id": body.lesson_id}
     done = await db.lesson_progress.update_one(
-        {"user_id": user["id"], "lesson_id": body.lesson_id},
-        {"$setOnInsert": {"id": new_id(), "score": body.score, "completed_at": now_iso()}}, upsert=True)
+        mine, {"$setOnInsert": {"id": new_id(), "score": body.score, "completed_at": now_iso(), "ops": [op]}}, upsert=True)
     if done.upserted_id is None:
         return {"already_completed": True}
-    pts = lesson["xp"] + (10 if body.score >= 80 else 0)
-    await db.users.update_one({"id": user["id"]}, {"$inc": {"nug_points": pts}})
-    await db.nug_events.insert_one({
-        "id": new_id(), "user_id": user["id"], "kind": "lesson",
-        "points": pts, "note": f"Completed lesson: {lesson['title']}", "at": now_iso()
-    })
+    await _finish_op("lesson_progress", mine, op)
     return {"earned_points": pts}
 
 # ------------------ TAX ------------------
@@ -1497,6 +1721,7 @@ async def tax_estimate(body: TaxIn, user: dict = Depends(get_current_user)):
         "recommended": better,
         "savings": round(abs(new_t - old_t), 2),
         "tax_year": TAX_YEAR_LABEL,
+        "assumptions": TAX_ASSUMPTIONS,
         "note": (f"Educational estimate for {TAX_YEAR_LABEL}: salaried resident under 60, including standard deduction, "
                  "87A rebate, surcharge and 4% cess. Not tax advice."),
     }
@@ -1726,10 +1951,21 @@ async def _coach_snapshot(user: dict) -> str:
 
     async def recurring():
         rows = await db.recurring.find({"user_id": uid, "active": True},
-                                       {"_id": 0, "name": 1, "amount": 1, "frequency": 1, "type": 1}).to_list(100)
+                                       {"_id": 0, "name": 1, "amount": 1, "frequency": 1, "type": 1, "category": 1,
+                                        "next_due": 1, "debt_id": 1}).to_list(100)
+        owed = await db.debts.find({"user_id": uid}, {"_id": 0, "id": 1, "name": 1, "balance": 1, "min_payment": 1}).to_list(50)
+        owed = [d for d in owed if _fin(d.get("balance")) is not None and _fin(d.get("min_payment")) is not None]
+        _, unpaired = match_emis([r for r in rows if _fin(r.get("amount")) is not None], owed)
+        unpaired = {id(r) for r in unpaired}
+        in_debts = [_label(r.get("name")) for r in rows if r.get("category") == "EMI" and r.get("type") != "income"
+                    and _fin(r.get("amount")) is not None and id(r) not in unpaired] if owed else []
+        today = today_ist()
         incomes = [r for r in rows if r.get("type") == "income"]
         rows = [r for r in rows if r.get("type") != "income"]
-        expected = [f"{_label(r.get('name'))} {_inr(a)}/{r.get('frequency')}" for r in incomes
+        def late(r):
+            day = local_day(r.get("next_due"))
+            return f" (OVERDUE since {day}, NOT confirmed as received)" if day and day < today else ""
+        expected = [f"{_label(r.get('name'))} {_inr(a)}/{r.get('frequency')}{late(r)}" for r in incomes
                     if (a := _fin(r.get("amount"))) is not None]
         head = ["Expected recurring income (planned, not yet received): " + "; ".join(expected[:5]) + "."] if expected else []
         if not rows:
@@ -1755,6 +1991,8 @@ async def _coach_snapshot(user: dict) -> str:
                        + (", excluding those listed below" if problems else "") + ".")
         if problems:
             res.append("Recurring commitments left out of the monthly total: " + "; ".join(problems[:6]) + ".")
+        if in_debts:
+            res.append("Already included in the debt payments above, don't add them again: " + "; ".join(in_debts[:5]) + ".")
         return head + res
 
     async def goals():
@@ -2270,6 +2508,7 @@ async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
                     def _finish(_task):
                         coach_release(reserved)
                         _coach_active.discard(active)
+                        _in_background(_purge_if_deleted(user["id"]))   # the request itself ended earlier
                         if not _task.cancelled() and _task.exception() is not None:
                             logging.error("Coach: late reply save failed (%s)", type(_task.exception()).__name__)
 
@@ -2404,7 +2643,7 @@ def _goal_pace(g: dict):
 
 @api.get("/goals-autopilot")
 async def goals_autopilot(user: dict = Depends(get_current_user)):
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     sip_map = {s["id"]: s for s in sips}
     out = []
@@ -2459,7 +2698,7 @@ async def _emergency_stats(user: dict, months: int = 6):
     if monthly_essentials == 0:
         ym, _ = month_keys()
         monthly_essentials = sum(e["amount"] for e in exps if month_of(e) == ym)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     ef_goal = next((g for g in goals if "emergency" in g["title"].lower()), None)
     current = ef_goal.get("saved_amount", 0) if ef_goal else 0
     recommended = monthly_essentials * months
@@ -2511,8 +2750,8 @@ async def del_asset(aid: str, user: dict = Depends(get_current_user)):
 async def networth(user: dict = Depends(get_current_user)):
     assets = await db.assets.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
     holdings = await db.holdings.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     invest_value = sum(h["units"] * h["current_price"] for h in holdings)
     goal_savings = sum(g.get("saved_amount", 0) for g in goals)
     auto_assets = []
@@ -2560,7 +2799,7 @@ async def smart_alerts(user: dict = Depends(get_current_user)):
         elif a["level"] == "warning":
             alerts.append({"id": a["id"], "level": "spending", "title": f"{a['category']} budget at {int(a['pct'])}%",
                            "message": a["message"], "route": "/app/budgets", "pct": a["pct"]})
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     for g in goals:
         pace = _goal_pace(g)
         if pace["status"] == "ahead" and pace["variance"] > 0.02 * g["target_amount"]:
@@ -2585,8 +2824,8 @@ async def action_center(user: dict = Depends(get_current_user)):
     ym, last_ym = month_keys()
     exps = await load_transactions(user["id"], (month_start() - timedelta(days=1)).replace(day=1))
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
     insights = []
 
@@ -2699,7 +2938,7 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
     month_spend_budgeted = sum(e["amount"] for e in exps if month_of(e) == ym and e["category"] in {b["category"] for b in budgets})
     budget_used_pct = round(month_spend_budgeted / total_limit * 100, 1) if total_limit else None
 
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     total_target = sum(g["target_amount"] for g in goals)
     goal_delta_pct = round(saved_week / total_target * 100, 1) if total_target else 0
 
@@ -2758,18 +2997,17 @@ async def daily_checkin(user: dict = Depends(get_current_user)):
             savers += 1
             saver_earned = True
     total = 10 + milestone_bonus
-    done = await db.users.update_one(
-        {"id": user["id"], "last_checkin": last},   # only if nobody checked in since we looked
-        {"$set": {"streak_days": streak, "last_checkin": today.isoformat(), "streak_savers": savers},
-         "$inc": {"nug_points": total}})
-    if not done.modified_count:
-        raise HTTPException(400, "Already checked in today")
     note = f"Daily check-in (day {streak})" + (" + 7-day streak bonus" if milestone_bonus else "")
     if saver_used:
         note += " · streak-saver pass used"
-    await db.nug_events.insert_one({
-        "id": new_id(), "user_id": user["id"], "kind": "checkin",
-        "points": total, "note": note, "at": now_iso()})
+    op = _op(user["id"], 0, {"kind": "checkin", "points": total, "note": note})
+    done = await db.users.update_one(
+        {"id": user["id"], "last_checkin": last},   # only if nobody checked in since we looked
+        {"$set": {"streak_days": streak, "last_checkin": today.isoformat(), "streak_savers": savers},
+         "$inc": {"nug_points": total}, "$push": {"ops": op}})
+    if not done.modified_count:
+        raise HTTPException(400, "Already checked in today")
+    await _finish_op("users", {"id": user["id"]}, op)
     return {"streak_days": streak, "points_earned": total, "milestone_bonus": milestone_bonus,
             "saver_used": saver_used, "saver_earned": saver_earned, "streak_savers": savers}
 
@@ -2797,8 +3035,8 @@ async def allocate_money(user: dict = Depends(get_current_user),
     surplus = max(0.0, income_m - spend_m)
     amt = float(amount) if amount and amount > 0 else (round(surplus) if surplus >= 1000 else 10000.0)
 
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
     ef = await _emergency_stats(user)
 
     weights, meta = {}, {}
@@ -3003,7 +3241,7 @@ async def seed_wealth_demo():
         for name, kind, val in [("HDFC Savings Account", "Bank", 42000), ("Cash in hand", "Cash", 2500)]:
             await db.assets.insert_one({"id": new_id(), "user_id": u["id"], "name": name, "kind": kind, "value": val, "created_at": now_iso()})
     if not await db.contributions.find_one({"user_id": u["id"]}):
-        goals = await db.goals.find({"user_id": u["id"]}, {"_id": 0}).to_list(10)
+        goals = await db.goals.find({"user_id": u["id"]}, {"_id": 0, "ops": 0}).to_list(10)
         for i, g in enumerate(goals[:2]):
             await db.contributions.insert_one({
                 "id": new_id(), "user_id": u["id"], "goal_id": g["id"], "goal_title": g["title"],
@@ -3029,11 +3267,16 @@ async def startup():
     await db.expenses.create_index([("user_id", 1), ("date", -1)])
     await db.expenses.create_index([("user_id", 1), ("import_key", 1)], unique=True,
                                    partialFilterExpression={"import_key": {"$exists": True}}, name="import_once")
+    await db.expenses.create_index([("user_id", 1), ("cycle_key", 1)], unique=True,
+                                   partialFilterExpression={"cycle_key": {"$exists": True}}, name="recurring_once")
+    await db.users.create_index("id")
     await db.goals.create_index("user_id")
     await db.debts.create_index("user_id")
     await db.budgets.create_index([("user_id", 1), ("category", 1)], unique=True)
     await ensure_coach_indexes()
     await db.recurring.create_index("user_id")
+    await _sweep_deletions()
+    await _recover_ops()
     await seed_demo()
     await seed_recurring_demo()
     await seed_investments_demo()

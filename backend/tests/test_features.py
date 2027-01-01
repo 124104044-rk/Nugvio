@@ -263,7 +263,7 @@ def test_every_collection_with_user_data_is_exported_and_deleted(app):
     import inspect
     import re
     used = set(re.findall(r"\bdb\.([a-z_]+)\.(?:insert|update|find)", inspect.getsource(app.server)))
-    assert used - {"users", "user_sessions"} <= set(app.server.USER_COLLECTIONS)
+    assert used - {"users", "user_sessions", "deleted_accounts"} <= set(app.server.USER_COLLECTIONS)
 
 
 def test_delete_account_removes_only_that_user(app):

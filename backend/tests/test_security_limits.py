@@ -17,7 +17,13 @@ CF = "162.158.10.20"       # a Cloudflare proxy address
 @pytest.fixture()
 def srv():
     server = _load_server(ORIGIN)
-    with TestClient(server.app, raise_server_exceptions=False) as c:
+
+    async def behind_proxy(scope, receive, send):      # as on Render: the connection comes from its router
+        if scope["type"] == "http":
+            scope = {**scope, "client": ("10.0.0.1", 1234)}
+        await server.app(scope, receive, send)
+
+    with TestClient(behind_proxy, raise_server_exceptions=False) as c:
         r = c.post("/api/auth/register", json={"name": "T", "email": "t@x.in", "password": PW})
         assert r.status_code == 200, r.text
         c.cookies.clear()
@@ -31,20 +37,60 @@ def login(c, email="t@x.in", pw=PW, xff="203.0.113.7"):
 
 # ---------- client address ----------
 
+PROXY = "10.0.0.1"
+
+
 @pytest.mark.parametrize("xff,peer,expected", [
-    ("203.0.113.7", "10.0.0.1", "203.0.113.7"),
-    ("1.1.1.9, 203.0.113.7", None, "203.0.113.7"),                    # fake entry on the left
-    (f"1.1.1.9, 203.0.113.7, {CF}", None, "203.0.113.7"),             # proxy listed last
-    (f"203.0.113.7, {CF}, 10.20.1.2", None, "203.0.113.7"),
-    ("203.0.113.7, not-an-ip", "198.51.100.4", "198.51.100.4"),
-    ("", "198.51.100.4", "198.51.100.4"),
-    ("", None, "unknown"),
-    (CF, "10.0.0.1", "10.0.0.1"),
-    ("::ffff:203.0.113.7", None, "203.0.113.7"),
-    ("2001:db8:1:2:3:4:5:6", None, "2001:db8:1:2::/64"),
+    # the connection comes from a trusted proxy: read the header from the right
+    ("203.0.113.7", PROXY, "203.0.113.7"),
+    ("203.0.113.7", CF, "203.0.113.7"),
+    ("1.1.1.9, 203.0.113.7", PROXY, "203.0.113.7"),                    # fake entry on the left
+    (f"1.1.1.9, 203.0.113.7, {CF}", PROXY, "203.0.113.7"),             # proxy listed last
+    (f"203.0.113.7, {CF}, 10.20.1.2", PROXY, "203.0.113.7"),
+    (f"1.1.1.9, {CF}, 203.0.113.7", PROXY, "203.0.113.7"),             # broken chain: a proxy further left proves nothing
+    ("::ffff:203.0.113.7", PROXY, "203.0.113.7"),
+    ("2001:db8:1:2:3:4:5:6", PROXY, "2001:db8:1:2::/64"),
+    ("1.1.1.9, 2a06:98c0:3600::103", PROXY, "2a06:98c0:3600::/64"),    # a program on Cloudflare is a visitor
+    (CF, PROXY, PROXY),
+    ("", PROXY, PROXY),
+    # the connection does not: the header is ignored, whatever it says
+    ("203.0.113.7", "198.51.100.4", "198.51.100.4"),
+    (f"203.0.113.7, {CF}, 10.0.0.1", "198.51.100.4", "198.51.100.4"),
+    ("203.0.113.7", None, "unknown"), ("203.0.113.7", "testclient", "unknown"), ("", "198.51.100.4", "198.51.100.4"), ("", None, "unknown"),
+    # malformed headers
+    ("203.0.113.7, not-an-ip", PROXY, PROXY), ("not-an-ip, 203.0.113.7", PROXY, "203.0.113.7"),
+    (" , ,203.0.113.7, ", PROXY, "203.0.113.7"), ("203.0.113.7:80", PROXY, PROXY), ("999.1.1.1", PROXY, PROXY),
+    ("\x00<script>", PROXY, PROXY), ("," * 5000, PROXY, PROXY),
 ])
 def test_client_ip(srv, xff, peer, expected):
     assert srv[0].client_ip(xff, peer) == expected
+
+
+def test_trusted_proxies_setting(srv):
+    import security as s
+    nets = s.load_trusted_proxies("203.0.113.0/24")
+    assert s.client_ip("192.0.2.1", "203.0.113.9", nets) == "192.0.2.1"
+    assert s.client_ip("192.0.2.1", PROXY, nets) == PROXY                  # not listed, so not trusted
+    assert s.load_trusted_proxies("none") == []
+    assert s.load_trusted_proxies("") == s.load_trusted_proxies("private, Cloudflare")
+    for bad in ("cloudfare", "10.0.0.1/8", "*"):
+        with pytest.raises(ValueError, match="TRUSTED_PROXIES"):
+            s.load_trusted_proxies(bad)
+
+
+def test_second_forwarded_header_line_cannot_be_hidden(srv):
+    _, c, _ = srv
+    for i in range(6):
+        r = c.post("/api/auth/login", json={"email": "t@x.in", "password": "wrong"},
+                   headers=[("X-Forwarded-For", f"1.1.1.{i}"), ("X-Forwarded-For", "203.0.113.7")])
+    assert r.status_code == 429
+
+
+def test_visitor_connected_directly_cannot_fake_an_address(srv):
+    server = srv[0]
+    with TestClient(server.app) as direct:
+        codes = [login(direct, pw="wrong", xff=f"203.0.113.{i}").status_code for i in range(6)]
+    assert codes == [401] * 5 + [429]
 
 
 # ---------- login limits ----------

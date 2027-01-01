@@ -144,8 +144,18 @@ class TestRegression:
         "/auth/me",
         "/expenses",
         "/budgets",
-        "/insights/summary",
+        # This line used to be "/insights/summary", a guess: no version of the backend ever had that
+        # route and no page calls it. Insights have always been served by these two.
+        "/action-center",
+        "/health-score",
     ])
     def test_endpoints_ok(self, auth, path):
         r = requests.get(f"{API}{path}", headers=auth, timeout=20)
         assert r.status_code == 200, f"{path} => {r.status_code} {r.text[:200]}"
+
+    def test_insights_contract(self, auth):
+        """What the Action Center page reads from /action-center."""
+        d = requests.get(f"{API}/action-center", headers=auth, timeout=20).json()
+        assert isinstance(d["insights"], list)
+        for i in d["insights"]:
+            assert i["title"] and i["message"] and i["route"].startswith("/app/")

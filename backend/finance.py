@@ -49,9 +49,19 @@ def next_due(current: date, frequency: str, due_day: Optional[int] = None) -> da
 
 
 # ------------------ INCOME TAX ------------------
-# Rates for FY 2025-26, carried forward unchanged for FY 2026-27. Resident individual under 60,
-# salary income. Review every year after the Union Budget.
+# Resident individual under 60 with salary income only. Checked against the Income Tax Department's
+# own text in January 2027; see "Tax rules" in docs/ARCHITECTURE.md for the pages and section numbers.
+#   FY 2025-26: Income-tax Act 1961, sections 115BAC, 87A, 16(ia), 80C
+#   FY 2026-27: Income-tax Act 2025, sections 202, 156, 19, 123. Finance Act 2026 kept the same rates.
+# Review every year after the Union Budget.
 TAX_YEAR_LABEL = "FY 2025-26 and FY 2026-27"
+TAX_ASSUMPTIONS = [
+    "You live in India for tax purposes (resident) and are under 60. Non-residents get no rebate; older people have different old-regime slabs.",
+    "All of this income is salary or pension. Capital gains, lottery winnings and crypto are taxed at special rates that are not included.",
+    "The standard deduction is taken off for you: ₹75,000 in the new regime, ₹50,000 in the old one.",
+    "Deductions count only in the old regime. 80C (section 123 from April 2026) is capped at ₹1,50,000. HRA and other deductions are used as you typed them, without checking their own limits.",
+    "Includes the rebate (section 87A, now 156), surcharge with marginal relief, and 4% cess. Employer NPS and other rare items are not included.",
+]
 _INF = float("inf")
 NEW_SLABS = [(400_000, 0), (800_000, .05), (1_200_000, .10), (1_600_000, .15), (2_000_000, .20),
              (2_400_000, .25), (_INF, .30)]
@@ -157,22 +167,96 @@ def is_recurring_spend(row: dict, recurring_names: set) -> bool:
     return bool(row.get("recurring_id")) or desc.endswith("(recurring)") or desc in recurring_names
 
 
+# ---------- which recurring EMI pays which debt ----------
+PER_MONTH = {"daily": 30, "weekly": 30 / 7, "monthly": 1}
+# Words that say "this is a loan payment" but not which loan.
+_LOAN_WORDS = {"emi", "emis", "loan", "card", "credit", "bill", "payment", "repayment", "instalment", "installment",
+               "monthly", "minimum", "min", "due", "bank", "my", "the", "for", "of", "recurring"}
+
+
+def _name(value) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
+def _loan_id_words(name) -> set:
+    """The words that tell one loan from another: "Bike EMI" -> {"bike"}, "Loan A" -> {"a"}."""
+    return set(re.findall(r"\w+", _name(name))) - _LOAN_WORDS
+
+
+def _names_agree(a, b) -> bool:
+    """True when both names could mean the same loan: "Bike EMI" and "Bike loan", or a name as general
+    as "EMI". False for "Loan A EMI" and "Loan B"."""
+    x, y = _loan_id_words(a), _loan_id_words(b)
+    return x <= y or y <= x
+
+
+def match_emis(recurring: list, debts: list) -> tuple:
+    """Pair each recurring payment with the one debt it pays, so a payment is never counted twice and
+    never hides a different debt. Returns ({debt index: amount paid per month}, [unpaired EMI items]).
+
+    Strongest evidence first: the debt chosen by the user (debt_id), then the same name, then an EMI
+    whose name fits and whose amount equals the debt's minimum (within 5%). Anything less certain
+    stays unpaired and both are counted: overstating bills is safer than hiding one."""
+    open_debts = [i for i, d in enumerate(debts) if d["balance"] > 0 and (d.get("min_payment") or 0) > 0]
+    items = [r for r in recurring if r.get("type") != "income"]
+    covered, left = {}, []
+
+    def pay(i, r):
+        covered[i] = covered.get(i, 0) + r["amount"] * PER_MONTH.get(r.get("frequency"), 1)
+
+    known = {d["id"]: i for i, d in enumerate(debts) if d.get("id")}
+    for r in items:
+        if r.get("debt_id") in known:
+            pay(known[r["debt_id"]], r)
+        else:
+            left.append(r)
+    unnamed = []
+    for r in left:
+        # open debts first; a paid-off one with this name still explains the item
+        i = next((i for i in open_debts + list(range(len(debts)))
+                  if i not in covered and _name(debts[i].get("name")) == _name(r.get("name"))), None)
+        if i is None:
+            unnamed.append(r)
+        else:
+            pay(i, r)
+    unpaired, pairs = [r for r in unnamed if r.get("category") == "EMI"], []
+    for n, r in enumerate(unpaired):
+        monthly = r["amount"] * PER_MONTH.get(r.get("frequency"), 1)
+        for i in open_debts:
+            gap = abs(monthly - debts[i]["min_payment"])
+            if i not in covered and gap <= 0.05 * debts[i]["min_payment"] and _names_agree(r.get("name"), debts[i].get("name")):
+                exact = _loan_id_words(r.get("name")) == _loan_id_words(debts[i].get("name"))
+                pairs.append((not exact, gap, n, i))
+    used = set()
+    for _, _, n, i in sorted(pairs):          # best pair first; each item and each debt is used once
+        if n not in used and i not in covered:
+            used.add(n)
+            pay(i, unpaired[n])
+    return covered, [r for n, r in enumerate(unpaired) if n not in used]
+
+
 def forecast_cashflow(today: date, balance: Optional[float], spending: list, recurring: list, debts: list,
-                      days: int = FORECAST_DAYS) -> dict:
+                      days: int = FORECAST_DAYS, confirmed_income: float = 0.0) -> dict:
     """Project the next `days` days from the user's own records.
 
     balance:   money in bank/cash now, or None if none is recorded
     spending:  the last 30 days of expenses, each with a "day" (date)
     recurring: active recurring items (type "income" or "expense")
     debts:     debts with a minimum monthly payment (they have no due date, so it is spread evenly)
+    confirmed_income: income transactions recorded in the last 30 days (shown, not projected)
+
+    Income comes in three kinds and only "expected" is projected. Confirmed income is already part of
+    the recorded balance. Overdue income (due before today, never posted) may not have arrived and may
+    never arrive, so it is reported separately and never added to the balance or the month check.
     Nothing is invented: unknown income or balance is reported as unknown."""
     names = {str(r.get("name") or "").strip().lower() for r in recurring if r.get("type") != "income"}
-    emi_items = any(r.get("category") == "EMI" and r.get("type") != "income" for r in recurring)
-    emis = 0.0 if emi_items else sum(
-        d.get("min_payment") or 0 for d in debts
-        if d["balance"] > 0 and str(d.get("name") or "").strip().lower() not in names)
+    covered, unpaired = match_emis(recurring, debts)
+    open_debts = [(i, d) for i, d in enumerate(debts) if d["balance"] > 0 and (d.get("min_payment") or 0) > 0]
+    # What recurring items don't already pay of each debt's minimum.
+    emis = sum(max(0.0, d["min_payment"] - covered.get(i, 0)) for i, d in open_debts)
     everyday = [e for e in spending if e["day"] <= today and not is_recurring_spend(e, names)
-                and not (emis and e.get("category") == "EMI")]
+                and not (e.get("category") == "EMI"          # a payment of a debt that is counted below
+                         and any(_names_agree(e.get("description"), d.get("name")) for _, d in open_debts))]
     # Average over the days since the first entry (7 to 30), including days with no spending.
     history = min(days, max(7, (today - min(e["day"] for e in everyday)).days + 1)) if everyday else 0
     daily = sum(e["amount"] for e in everyday) / history if history else 0.0
@@ -186,11 +270,14 @@ def forecast_cashflow(today: date, balance: Optional[float], spending: list, rec
             guard += 1
             events.append({"date": max(due, today + timedelta(days=1)), "due": due, "name": r["name"],
                            "amount": r["amount"], "type": "income" if r.get("type") == "income" else "expense",
-                           "category": r.get("category"), "overdue": due <= today})
+                           "category": r.get("category"), "overdue": due <= today,
+                           "status": "overdue" if due < today else "due_today" if due == today else "expected"})
             due = next_due(due, r["frequency"], r.get("due_day"))
     events.sort(key=lambda e: (e["date"], e["name"]))
 
-    income = sum(e["amount"] for e in events if e["type"] == "income")
+    counted = [e for e in events if not (e["type"] == "income" and e["status"] == "overdue")]
+    income = sum(e["amount"] for e in counted if e["type"] == "income")
+    overdue_income = sum(e["amount"] for e in events if e["type"] == "income") - income
     bills = sum(e["amount"] for e in events if e["type"] == "expense")
     outgo = bills + emis + daily * days
     has_income = any(r.get("type") == "income" for r in recurring)
@@ -199,7 +286,7 @@ def forecast_cashflow(today: date, balance: Optional[float], spending: list, rec
     if balance is not None:
         for i in range(1, days + 1):
             day = today + timedelta(days=i)
-            bal += sum(e["amount"] if e["type"] == "income" else -e["amount"] for e in events if e["date"] == day)
+            bal += sum(e["amount"] if e["type"] == "income" else -e["amount"] for e in counted if e["date"] == day)
             bal -= daily + emis / days
             forecast.append({"day": i, "date": day.isoformat(), "balance": round(bal, 2)})
             if bal < LOW_BALANCE and not warnings:
@@ -215,6 +302,13 @@ def forecast_cashflow(today: date, balance: Optional[float], spending: list, rec
         notes.append(f"Everyday spending is your average over the last {history} days, leaving out recurring items.")
     else:
         notes.append("No everyday spending is recorded in the last 30 days, so it is counted as ₹0.")
+    if overdue_income:
+        notes.append(f"{rupees(overdue_income)} of overdue income is left out, because it hasn't been confirmed. "
+                     "If it arrived, post it in Recurring.")
+    if unpaired and any(i not in covered for i, _ in open_debts):
+        which = ", ".join(str(r["name"]) for r in unpaired[:3])
+        notes.append(f"{which}: not matched to one of your debts, so both are counted. "
+                     "If it pays one of them, choose that debt in Recurring.")
     if emis:
         notes.append("Minimum debt payments have no due date in NugVio, so they are spread evenly over the month.")
     return {
@@ -223,6 +317,8 @@ def forecast_cashflow(today: date, balance: Optional[float], spending: list, rec
         "upcoming": [{**e, "date": e["date"].isoformat(), "due": e["due"].isoformat()} for e in events][:60],
         "month_check": {
             "expected_income": round(income, 2) if has_income else None,
+            "overdue_income": round(overdue_income, 2),            # not counted
+            "confirmed_income": round(confirmed_income, 2),        # last 30 days, already in the balance
             "bills": round(bills, 2), "debt_payments": round(emis, 2), "everyday": round(daily * days, 2),
             "total_outgo": round(outgo, 2),
             "left_over": round(income - outgo, 2) if has_income else None,

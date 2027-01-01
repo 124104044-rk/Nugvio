@@ -4,6 +4,7 @@ Kept apart from server.py so each rule can be read and tested on its own. Nothin
 the database.
 """
 import ipaddress
+import os
 import time
 from typing import Optional
 
@@ -29,17 +30,42 @@ def check_new_password(p: str) -> str:
 
 
 # ------------------ CLIENT ADDRESS ------------------
-# Cloudflare's published proxy ranges (https://www.cloudflare.com/ips/). Render's public traffic
-# passes through Cloudflare.
-_PROXY_NETS = [ipaddress.ip_network(n) for n in (
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
-    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
-    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
-    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
-    "2a06:98c0::/29", "2c0f:f248::/32",
-)] + [ipaddress.ip_network(n) for n in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fc00::/7",
-)]
+# A visitor can write anything in X-Forwarded-For, so it is believed only when the connection itself
+# comes from one of these proxies, and only as far back as an unbroken chain of them.
+# "cloudflare": published ranges, https://www.cloudflare.com/ips/ (Render's traffic passes through it)
+# "private":    addresses inside the host's own network, where Render's router is
+PROXY_GROUPS = {
+    "cloudflare": (
+        "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+        "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+        "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+        "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+        "2a06:98c0::/29", "2c0f:f248::/32"),
+    "private": ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fc00::/7"),
+}
+# Programs that anyone can run on Cloudflare (Workers) connect from here. They are visitors, not our proxy.
+_CF_WORKERS = ipaddress.ip_network("2a06:98c0:3600::/48")
+
+
+def load_trusted_proxies(setting: Optional[str] = None) -> list:
+    """TRUSTED_PROXIES: comma-separated groups or networks, e.g. "private,cloudflare,203.0.113.0/24".
+    "none" trusts nobody. A typo stops the server at startup instead of silently trusting the wrong thing."""
+    setting = os.environ.get("TRUSTED_PROXIES", "") if setting is None else setting
+    nets = []
+    for part in (setting.strip() or "private,cloudflare").split(","):
+        part = part.strip().lower()
+        if part in ("", "none"):
+            continue
+        for net in PROXY_GROUPS.get(part, (part,)):
+            try:
+                nets.append(ipaddress.ip_network(net))
+            except ValueError:
+                raise ValueError(f"TRUSTED_PROXIES: {net!r} is not a network like 203.0.113.0/24, "
+                                 f"or one of: {', '.join(PROXY_GROUPS)}, none") from None
+    return nets
+
+
+TRUSTED_PROXIES = load_trusted_proxies()
 
 
 def _parse_ip(text: str):
@@ -50,22 +76,32 @@ def _parse_ip(text: str):
     return getattr(ip, "ipv4_mapped", None) or ip
 
 
-def client_ip(forwarded_for: str, peer: Optional[str]) -> str:
+def _trusted(ip, nets) -> bool:
+    return (any(ip in net for net in nets if net.version == ip.version)
+            and not (ip.version == 6 and ip in _CF_WORKERS))
+
+
+def client_ip(forwarded_for: str, peer: Optional[str], trusted: Optional[list] = None) -> str:
     """The visitor's address, for rate limiting only.
 
-    X-Forwarded-For is a list that each proxy APPENDS to, and a visitor can send their own fake
-    entries, which end up on the left. So read from the right and skip our own proxies (Cloudflare
-    and private addresses): the first address left is the one a trusted proxy actually saw."""
+    peer is who is really connected to us. If it isn't a trusted proxy, it IS the visitor and the
+    header is ignored. Otherwise read the header from the right (each proxy appends the address it
+    saw) and stop at the first address that isn't a trusted proxy."""
+    nets = TRUSTED_PROXIES if trusted is None else trusted
+    ip = _parse_ip(peer or "")
+    if ip is None:
+        return "unknown"
+    if not _trusted(ip, nets):
+        return _bucket(ip)
     for part in reversed((forwarded_for or "").split(",")):
         if not part.strip():
             continue
-        ip = _parse_ip(part)
-        if ip is None:
-            break    # garbage can only come from the visitor: nothing further left is trustworthy
-        if not any(ip in net for net in _PROXY_NETS if net.version == ip.version):
-            return _bucket(ip)
-    ip = _parse_ip(peer or "")
-    return _bucket(ip) if ip else "unknown"
+        hop = _parse_ip(part)
+        if hop is None:
+            break    # unreadable: nothing further left can be trusted either
+        if not _trusted(hop, nets):
+            return _bucket(hop)
+    return _bucket(ip)
 
 
 def _bucket(ip) -> str:

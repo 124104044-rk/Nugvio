@@ -151,6 +151,72 @@ def test_emi_entered_as_recurring_replaces_the_debt_minimum():
     assert r["month_check"]["debt_payments"] == 0 and r["month_check"]["bills"] == 3000
 
 
+def emi(name, amount, due="2027-01-05", **k):
+    return {**rec(name, amount, due), "category": "EMI", **k}
+
+
+LOANS = [debt("Loan A", 50_000, 10, 2000), debt("Loan B", 90_000, 10, 3000)]
+
+
+@pytest.mark.parametrize("items,total", [
+    ([], 5000),
+    ([emi("Loan A", 2000)], 5000),                             # the reported bug: this gave 2,000
+    ([emi("Loan A EMI", 2000)], 5000),
+    ([emi("EMI", 2000)], 5000),                                # no name, but only Loan A has this amount
+    ([emi("Loan A EMI", 2000), emi("loan  b emi", 3000)], 5000),
+    ([emi("Loan A", 1500)], 5000),                             # pays part of the minimum: 1500 + 500 + 3000
+    ([emi("Loan A", 2500)], 5500),
+    ([emi("Loan A", 500, "2027-01-02", frequency="weekly")], 2500 + 3000),     # 5 weekly payments cover the minimum
+    ([emi("Loan C EMI", 2000)], 7000),                         # a different loan with the same amount
+    ([emi("Loan A EMI", 9000)], 14_000),                       # similar name but a very different amount
+    ([emi("HDFC", 3000, debt_id="b")], 5000),                  # chosen by the user
+    ([emi("Loan A", 2000, debt_id="b")], 2000 + 1000 + 2000),  # the user's choice beats the name
+    ([emi("Loan A", 2000, type="income")], 5000),
+])
+def test_each_emi_covers_only_its_own_debt(items, total):
+    debts = [{**LOANS[0], "id": "a"}, {**LOANS[1], "id": "b"}]
+    m = f.forecast_cashflow(TODAY, 100_000, [], items, debts)["month_check"]
+    assert m["total_outgo"] == pytest.approx(total)
+
+
+def test_forecast_balance_includes_every_loan():
+    r = f.forecast_cashflow(TODAY, 100_000, [], [emi("Loan A", 2000)], LOANS)
+    assert r["forecast"][-1]["balance"] == 95_000
+    assert (r["month_check"]["bills"], r["month_check"]["debt_payments"]) == (2000, 3000)
+
+
+def test_unmatched_emi_is_explained_and_paid_off_debts_are_ignored():
+    r = f.forecast_cashflow(TODAY, None, [], [emi("Scooter EMI", 2000)], LOANS)
+    assert any("Scooter EMI: not matched" in n for n in r["notes"])
+    r = f.forecast_cashflow(TODAY, None, [], [emi("Loan A", 2000)], [{**LOANS[0], "balance": 0}, LOANS[1]])
+    assert r["month_check"]["total_outgo"] == 5000 and not any("not matched" in n for n in r["notes"])
+
+
+def test_emi_spending_is_everyday_only_when_it_is_for_an_untracked_loan():
+    def daily(desc): return f.forecast_cashflow(TODAY, 1, [spend(700, 6, desc, "EMI")], [], LOANS)["avg_daily_spend"]
+    assert (daily("Loan A EMI"), daily("EMI"), daily("Loan C EMI")) == (0, 0, 100)
+
+
+@pytest.mark.parametrize("due,overdue,expected", [
+    ("2026-11-10", 10_000, 5000),     # Nov and Dec missed, 10 Jan still expected
+    ("2026-11-01", 10_000, 5000),     # third cycle is due today: expected, not overdue (was 15,000 "tomorrow")
+    ("2026-12-31", 5000, 5000),
+    ("2027-01-05", 0, 5000)])
+def test_overdue_income_is_never_treated_as_received(due, overdue, expected):
+    r = f.forecast_cashflow(TODAY, 0, [], [rec("Stipend", 5000, due, type="income")], [], confirmed_income=1234)
+    m = r["month_check"]
+    assert (m["overdue_income"], m["expected_income"], m["confirmed_income"]) == (overdue, expected, 1234)
+    assert r["forecast"][-1]["balance"] == expected
+    assert r["forecast"][0]["balance"] == (5000 if due.endswith("-01") else 0)
+    assert any("overdue income is left out" in n for n in r["notes"]) == bool(overdue)
+    assert sum(e["amount"] for e in r["upcoming"] if e["status"] == "overdue") == overdue
+
+
+def test_overdue_bills_are_still_owed():
+    r = f.forecast_cashflow(TODAY, 1000, [], [rec("Rent", 400, "2026-12-31")], [])
+    assert r["forecast"][0]["balance"] == 600 and r["forecast"][-1]["balance"] == 200
+
+
 def test_overdue_and_repeating_items():
     r = f.forecast_cashflow(TODAY, 0, [], [rec("Tiffin", 100, "2026-12-25", "weekly")], [])
     assert [e["due"] for e in r["upcoming"]] == ["2026-12-25", "2027-01-01", "2027-01-08", "2027-01-15", "2027-01-22", "2027-01-29"]
