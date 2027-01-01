@@ -172,6 +172,10 @@ class LoginLimiter:
         self._hits.pop(acct, None)
         self._take_back(addr, t)
 
+    def unlock(self, email: str, ip: str) -> None:
+        """After a password reset, earlier wrong guesses from here no longer matter."""
+        self._hits.pop(self._keys(email, ip)[0], None)
+
     def cancel(self, email: str, ip: str, t: float) -> None:
         """The password was never checked (e.g. database error): don't count it."""
         for key in self._keys(email, ip):

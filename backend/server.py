@@ -32,6 +32,8 @@ from pydantic import AfterValidator, BaseModel, Field, EmailStr, ConfigDict, fie
 from finance import (IST, match_emis, rupees, categorize as rule_categorize, check_date, forecast_cashflow, local_day, next_due,
                      simulate_debts as _simulate_debts, sip_instalments, tax_new_regime, tax_old_regime,
                      TAX_ASSUMPTIONS, TAX_YEAR_LABEL)
+from email_codes import CodeError, EXPIRED, EmailCodes, TooMany, create_indexes as create_email_indexes
+from emailer import EmailError, load_mailer, message as email_message
 from txn_import import MAX_MESSAGES, MAX_TEXT, parse_messages
 from security import (LOGIN_PASSWORD_MAX, PASSWORD_MIN, LoginLimiter, SecurityHeadersMiddleware,
                       check_new_password, client_ip, password_bytes)
@@ -168,6 +170,9 @@ def verify_pw(p: str, h: Optional[str]) -> bool:
     except Exception:
         return False
 
+# Compared against when there is no account, so that answer takes as long as a wrong password.
+NO_ACCOUNT_HASH = "$2b$12$ZpXCIZtcKMNoGab2P9jqjuMd/CC4MY8JwgGGS9v5hl5hQHJ36CdFm"
+
 def make_token(user_id: str, email: str, session_version: int = 0) -> str:
     payload = {
         "sub": user_id,
@@ -181,7 +186,7 @@ def make_token(user_id: str, email: str, session_version: int = 0) -> str:
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
 
 # Internal fields that never leave the server with a user record.
-USER_FIELDS = {"_id": 0, "password_hash": 0, "ops": 0, "done_ops": 0}
+USER_FIELDS = {"_id": 0, "password_hash": 0, "ops": 0, "done_ops": 0, "sessions_after": 0, "notice": 0}
 # An account whose owner has confirmed deletion no longer exists for anyone, even while its records
 # are still being removed (see "ACCOUNT DELETION").
 LIVE = {"deleting": {"$exists": False}}
@@ -198,7 +203,9 @@ async def _session_user(token: str):
     if exp < now_utc():
         await db.user_sessions.delete_one({"session_token": token})
         return None
-    return await db.users.find_one({"id": s["user_id"], **LIVE}, USER_FIELDS)
+    # A password reset sets sessions_after: every Google session from before it is over.
+    return await db.users.find_one({"id": s["user_id"], **LIVE, "$or": [
+        {"sessions_after": {"$exists": False}}, {"sessions_after": {"$lte": s.get("created_at") or ""}}]}, USER_FIELDS)
 
 async def _user_from_token(token: str):
     """Resolve a JWT (or an OAuth session token) to a user. Returns (user, error_detail)."""
@@ -495,27 +502,36 @@ async def _find_by_email(email: str) -> Optional[dict]:
         return None
     return u
 
-@api.post("/auth/register")
-async def register(body: RegisterIn, request: Request, response: Response):
-    email = body.email.lower().strip()
-    if await _find_by_email(email):
-        raise HTTPException(400, "Email already registered")
-    uid = new_id()
+async def _create_password_user(email: str, name: str, password_hash: str, **extra) -> dict:
+    """Save a new account. Raises DuplicateKeyError if the email was taken a moment ago."""
     doc = {
-        "id": uid,
+        "id": new_id(),
         "email": email,
-        "name": body.name.strip(),
-        "password_hash": await asyncio.to_thread(hash_pw, body.password),
+        "name": name,
+        "password_hash": password_hash,
         "nug_points": 100,  # welcome bonus
         "streak_days": 1,
         "created_at": now_iso(),
+        **extra,
     }
+    await db.users.insert_one(doc)
+    return doc
+
+@api.post("/auth/register")
+async def register(body: RegisterIn, request: Request, response: Response):
+    """With email switched on: sends a code and creates nothing yet (see /auth/register/verify).
+    Without it: creates the account straight away, as before."""
+    email = body.email.lower().strip()
+    if mailer:
+        return await _start_signup(email, body, request)
+    if await _find_by_email(email):
+        raise HTTPException(400, "Email already registered")
     try:
-        await db.users.insert_one(doc)
+        doc = await _create_password_user(email, body.name.strip(), await asyncio.to_thread(hash_pw, body.password))
     except DuplicateKeyError:   # two sign-ups for one email at the same moment
         raise HTTPException(400, "Email already registered")
     token = await _start_password_session(request, response, doc)
-    return {"id": uid, "email": email, "name": doc["name"], "nug_points": 100, "token": token}
+    return {"id": doc["id"], "email": email, "name": doc["name"], "nug_points": 100, "token": token}
 
 login_limiter = LoginLimiter()
 
@@ -538,7 +554,8 @@ async def _password_login(email: str, password: str, request: Request) -> Option
     try:
         u = await _find_by_email(email)
         # bcrypt is slow on purpose; a thread keeps other users' requests moving meanwhile.
-        ok = await asyncio.to_thread(verify_pw, password, (u or {}).get("password_hash"))
+        known = (u or {}).get("password_hash")
+        ok = await asyncio.to_thread(verify_pw, password, known or NO_ACCOUNT_HASH) and bool(known)
     except BaseException:
         login_limiter.cancel(email, ip, attempt)
         raise
@@ -579,6 +596,12 @@ def _link_token(user: dict) -> str:
     return pyjwt.encode({"aud": "google-link", "uid": user["id"], "email": user["email"],
                          "exp": now_utc() + timedelta(minutes=LINK_MINUTES)}, JWT_SECRET, algorithm=JWT_ALGO)
 
+def _read_link_token(token: str) -> Optional[dict]:
+    try:
+        return pyjwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGO], audience="google-link")
+    except pyjwt.InvalidTokenError:
+        return None
+
 class GoogleSessionIn(BaseModel):
     session_id: str = Field(min_length=1, max_length=2048)
 
@@ -613,6 +636,7 @@ async def google_session(body: GoogleSessionIn, request: Request, response: Resp
             "name": data.get("name") or email.split("@")[0],
             "picture": data.get("picture"),
             "auth_provider": "google",
+            "email_verified_at": now_iso(),
             "nug_points": 100,
             "streak_days": 1,
             "created_at": now_iso(),
@@ -645,22 +669,232 @@ class GoogleLinkIn(BaseModel):
 @api.post("/auth/google/link")
 async def google_link(body: GoogleLinkIn, request: Request, response: Response):
     """Connect Google to a password account: needs the proof from /auth/google/session and the password."""
-    try:
-        proof = pyjwt.decode(body.link_token, JWT_SECRET, algorithms=[JWT_ALGO], audience="google-link")
-    except pyjwt.InvalidTokenError:
+    proof = _read_link_token(body.link_token)
+    if not proof:
         raise HTTPException(400, "This took too long. Please choose Continue with Google again.")
     u = await _password_login(proof["email"], body.password, request)
     if not u or u["id"] != proof["uid"]:
         raise HTTPException(401, "That isn't the password for this account.")
     _not_for_demo(u)
-    await db.users.update_one({"id": u["id"]}, {"$set": {"google_linked_at": now_iso()}})
+    # Only while the password just checked is still the current one (a reset may have happened meanwhile).
+    linked = await db.users.update_one({"id": u["id"], "password_hash": u["password_hash"], **LIVE},
+                                       {"$set": {"google_linked_at": now_iso()}})
+    if not linked.matched_count:
+        raise HTTPException(401, "That isn't the password for this account.")
     token = await _start_password_session(request, response, u)
     return {"id": u["id"], "email": u["email"], "name": u["name"], "nug_points": u.get("nug_points", 0), "token": token}
+
+# ---------- EMAIL CODES: sign-up, forgotten password, confirming an older account ----------
+# Rules that keep this safe (limits and storage are in email_codes.py):
+# - An answer never shows whether an account exists. Only the email itself says which case it was.
+# - Sending happens after the answer, so timing doesn't show it either.
+# - A code proves that someone can read the mailbox now. Nothing else counts as owning an email.
+mailer = load_mailer()          # None: email is switched off
+email_codes = EmailCodes(JWT_SECRET)
+
+def _is_verified(user: dict) -> bool:
+    """The owner of this email has been confirmed: by a code, or by Google."""
+    return bool(user.get("email_verified_at") or user.get("google_linked_at") or user.get("auth_provider") == "google")
+
+def _need_mailer() -> None:
+    if not mailer:
+        raise HTTPException(503, "Email isn't switched on for NugVio yet, so codes can't be sent.")
+
+def _code_problem(e: Exception) -> HTTPException:
+    if isinstance(e, TooMany):
+        wait = f"{e.wait} seconds" if e.wait < 120 else f"{(e.wait + 59) // 60} minutes"
+        return HTTPException(429, f"Too many requests. Please wait {wait} and try again.", headers={"Retry-After": str(e.wait)})
+    return HTTPException(400, str(e))
+
+async def _send_email(to: str, kind: str, code: str = "") -> bool:
+    try:
+        if not await email_codes.allow_send(db, mailer.daily_limit, now_utc()):
+            logging.error("Email not sent: the daily limit is reached")
+            return False
+        await mailer.send(to, *email_message(kind, code), key=new_id())
+        return True
+    except EmailError as e:
+        logging.error("Email not sent: %s", e)
+    except Exception as e:
+        logging.error("Email not sent: %s", type(e).__name__)
+    return False
+
+async def _ask_allowed(email: str, request: Request) -> None:
+    try:
+        await email_codes.allow_ask(db, email, _request_ip(request), now_utc())
+    except TooMany as e:
+        raise _code_problem(e)
+
+async def _send_code(purpose: str, email: str, kind: Optional[str], **data) -> dict:
+    """kind: which email to send. None sends nothing, and the answer is the same."""
+    ticket, code = await email_codes.create(db, purpose, email, now_utc(), kind=kind, **data)
+    if kind:
+        _in_background(_send_email(email, kind, code))
+    return {"ticket": ticket, "expires_minutes": 10}
+
+async def _checked_code(purpose: str, ticket: str, code: str, request: Request) -> dict:
+    try:
+        await email_codes.allow_try(db, _request_ip(request), now_utc())
+        return await email_codes.check(db, purpose, ticket, code, now_utc())
+    except (TooMany, CodeError) as e:
+        raise _code_problem(e)
+
+async def _use_code(row: dict) -> None:
+    try:
+        await email_codes.use(db, row)
+    except CodeError as e:
+        raise _code_problem(e)
+
+Ticket = Annotated[str, Field(min_length=1, max_length=100)]
+Code = Annotated[str, Field(min_length=1, max_length=20)]
+
+class CodeIn(BaseModel):
+    ticket: Ticket
+    code: Code
+
+class TicketIn(BaseModel):
+    ticket: Ticket
+
+@api.get("/auth/options")
+async def auth_options():
+    """What the login pages may offer."""
+    return {"email": mailer is not None}
+
+@api.post("/auth/code/resend")
+async def resend_code(body: TicketIn, request: Request):
+    _need_mailer()
+    row = await email_codes.find(db, body.ticket, now_utc())
+    if not row:
+        raise HTTPException(400, "This page is too old. Please start again.")
+    await _ask_allowed(row["email"], request)
+    code = await email_codes.renew(db, body.ticket, now_utc())
+    if code and row["kind"]:
+        _in_background(_send_email(row["email"], row["kind"], code))
+    return {"ok": True, "expires_minutes": 10}
+
+async def _start_signup(email: str, body: RegisterIn, request: Request) -> JSONResponse:
+    """The account is created only when the code comes back. So nobody can register, or reserve, an
+    address they can't read. Each sign-up has its own ticket: a code finishes the sign-up (and sets the
+    password) of the page that asked for it, never one a stranger started for the same address."""
+    await _ask_allowed(email, request)
+    password_hash = await asyncio.to_thread(hash_pw, body.password)      # always, so the time is the same
+    taken = await _find_by_email(email)
+    signup = None if taken else {"name": body.name.strip(), "password_hash": password_hash}
+    kind = "signup" if not taken else None if is_demo(taken) else "exists"
+    return JSONResponse(status_code=202, content={"verify": True, **await _send_code("signup", email, kind, signup=signup)})
+
+@api.post("/auth/register/verify")
+async def verify_signup(body: CodeIn, request: Request, response: Response):
+    _need_mailer()
+    row = await _checked_code("signup", body.ticket, body.code, request)
+    await _use_code(row)
+    if not row["signup"]:
+        raise HTTPException(400, EXPIRED)
+    taken = HTTPException(409, "This email already has an account. Please log in.")   # they own it, so it's no secret
+    if await _find_by_email(row["email"]):
+        raise taken
+    try:
+        u = await _create_password_user(row["email"], **row["signup"], email_verified_at=now_iso())
+    except DuplicateKeyError:
+        raise taken
+    await email_codes.forget(db, row["email"])
+    token = await _start_password_session(request, response, u)
+    return {"id": u["id"], "email": u["email"], "name": u["name"], "nug_points": u["nug_points"], "token": token}
+
+class ForgotIn(BaseModel):
+    email: EmailStr
+
+@api.post("/auth/password/forgot")
+async def forgot_password(body: ForgotIn, request: Request):
+    _need_mailer()
+    email = body.email.lower().strip()
+    await _ask_allowed(email, request)
+    u = await _find_by_email(email)
+    if not u or is_demo(u):
+        return await _send_code("reset", email, None, user_id=None)
+    if not u.get("password_hash"):
+        return await _send_code("reset", email, "google", user_id=None)
+    return await _send_code("reset", email, "reset", user_id=u["id"], version=u.get("session_version", 0))
+
+class ResetIn(CodeIn):
+    new_password: str = Field(min_length=PASSWORD_MIN)
+    # From /auth/google/session, when the reset started on the "Connect Google" page.
+    link_token: Optional[str] = Field(default=None, max_length=2048)
+
+    @field_validator("new_password")
+    @classmethod
+    def _rules(cls, v):
+        return check_new_password(v)
+
+@api.post("/auth/password/reset")
+async def reset_password(body: ResetIn, request: Request):
+    """Set a new password with a code. One database step changes the password, marks the email as
+    confirmed and ends every session and every other reset code (they carry the old session_version)."""
+    _need_mailer()
+    row = await _checked_code("reset", body.ticket, body.code, request)
+    new_hash = await asyncio.to_thread(hash_pw, body.new_password)
+    await _use_code(row)
+    if not row["user_id"]:
+        raise HTTPException(400, EXPIRED)
+    # Google is connected only if this browser also proved it a moment ago, for this same account.
+    proof = _read_link_token(body.link_token) if body.link_token else None
+    link = bool(proof and proof["uid"] == row["user_id"])
+    now = now_iso()
+    before = await db.users.find_one_and_update(
+        {"id": row["user_id"], "email": row["email"], **LIVE, "password_hash": {"$exists": True},
+         "session_version": row["version"] or {"$in": [0, None]}},
+        {"$set": {"password_hash": new_hash, "email_verified_at": now, "sessions_after": now, "notice": "reset_done",
+                  **({"google_linked_at": now} if link else {})},
+         "$inc": {"session_version": 1}})
+    if not before:
+        raise HTTPException(400, EXPIRED)
+    try:        # tidying up: everything below already stopped working in the step above
+        await db.user_sessions.delete_many({"user_id": row["user_id"], "created_at": {"$lt": now}})
+        await email_codes.forget(db, row["email"])
+    except PyMongoError as e:
+        logging.warning("Password reset: clean-up skipped (%s)", type(e).__name__)
+    login_limiter.unlock(row["email"], _request_ip(request))
+    _in_background(_send_notice(row["user_id"]))
+    # unconfirmed_before: someone else may have created this account with the owner's address.
+    return {"ok": True, "google_linked": link or bool(before.get("google_linked_at")),
+            "unconfirmed_before": not _is_verified(before)}
+
+async def _send_notice(uid: str) -> None:
+    """Send the security email noted on the user. The note is removed only after it was accepted, so
+    one that failed is sent at the next start."""
+    u = await db.users.find_one({"id": uid, "notice": {"$exists": True}, **LIVE})
+    if u and mailer and await _send_email(u["email"], u["notice"]):
+        await db.users.update_one({"id": uid, "notice": u["notice"]}, {"$unset": {"notice": ""}})
+
+async def _send_leftover_notices() -> None:
+    async for u in db.users.find({"notice": {"$exists": True}}, {"id": 1}):
+        await _send_notice(u["id"])
+
+@api.post("/account/email/code")
+async def start_email_check(request: Request, user: dict = Depends(get_current_user)):
+    """For accounts from before email confirmation existed. Optional: they keep working without it."""
+    _need_mailer()
+    _not_for_demo(user)
+    if _is_verified(user):
+        raise HTTPException(400, "Your email is already confirmed.")
+    await _ask_allowed(user["email"], request)
+    return await _send_code("verify", user["email"], "verify", user_id=user["id"])
+
+@api.post("/account/email/verify")
+async def finish_email_check(body: CodeIn, request: Request, user: dict = Depends(get_current_user)):
+    _need_mailer()
+    row = await _checked_code("verify", body.ticket, body.code, request)
+    if row["user_id"] != user["id"]:
+        raise HTTPException(400, EXPIRED)
+    await _use_code(row)
+    await db.users.update_one({"id": user["id"], "email": row["email"], **LIVE}, {"$set": {"email_verified_at": now_iso()}})
+    return {"ok": True}
 
 @api.get("/auth/me")
 async def me(user: dict = Depends(get_current_user)):
     has_password = await db.users.find_one({"id": user["id"], "password_hash": {"$exists": True}}, {"_id": 1})
-    return {**user, "has_password": has_password is not None}   # False: signs in with Google only
+    return {**user, "has_password": has_password is not None,   # False: signs in with Google only
+            "can_confirm_email": mailer is not None and not _is_verified(user) and not is_demo(user)}
 
 @api.patch("/me")
 async def update_me(body: MeUpdate, user: dict = Depends(get_current_user)):
@@ -678,7 +912,8 @@ USER_COLLECTIONS = ["expenses", "budgets", "goals", "contributions", "debts", "d
                     "health_snapshots"]
 
 # Not a user's own records. Everything else in the database is checked for the user's id.
-INTERNAL_COLLECTIONS = {"users", "deleted_accounts"}
+INTERNAL_COLLECTIONS = {"users", "deleted_accounts", "email_limits"}
+NOT_EXPORTED = {"user_sessions", "email_codes"}      # security records: deleted, but not part of "your data"
 
 async def _user_data_collections() -> list:
     """Every collection that may hold this app's user records, including ones no current code uses
@@ -741,8 +976,9 @@ def _not_for_demo(user: dict) -> None:
     if is_demo(user):
         raise HTTPException(403, "The shared demo account can't do this. Create your own free account to try it.")
 
-async def _confirm_password(user: dict, password: str, request: Request) -> None:
-    """Re-check the password before a sensitive change, with the same guess limit as login."""
+async def _confirm_password(user: dict, password: str, request: Request) -> str:
+    """Re-check the password before a sensitive change, with the same guess limit as login.
+    Returns the stored hash it matched."""
     ip = _request_ip(request)
     wait = login_limiter.retry_after(user["email"], ip)
     if wait:
@@ -752,13 +988,16 @@ async def _confirm_password(user: dict, password: str, request: Request) -> None
     if not await asyncio.to_thread(verify_pw, password, (u or {}).get("password_hash")):
         raise HTTPException(400, "Your current password isn't right")
     login_limiter.succeed(user["email"], ip, attempt)
+    return u["password_hash"]
 
-async def _end_other_sessions(user: dict, request: Request, response: Response, extra: Optional[dict] = None) -> dict:
-    """Invalidate every token and Google session except the one making this request."""
-    u = await db.users.find_one_and_update({"id": user["id"], **LIVE}, {"$inc": {"session_version": 1}, **({"$set": extra} if extra else {})},
+async def _end_other_sessions(user: dict, request: Request, response: Response, extra: Optional[dict] = None,
+                              match: Optional[dict] = None) -> dict:
+    """Invalidate every token and Google session except the one making this request.
+    match: what must still be true of the user record."""
+    u = await db.users.find_one_and_update({"id": user["id"], **LIVE, **(match or {})}, {"$inc": {"session_version": 1}, **({"$set": extra} if extra else {})},
                                            return_document=ReturnDocument.AFTER)
     if not u:
-        raise HTTPException(401, "User not found")
+        raise HTTPException(401, "You were signed out. Please log in again.")
     current = request.cookies.get("session_token")
     await db.user_sessions.delete_many({"user_id": user["id"], "session_token": {"$ne": current}})
     token = make_token(user["id"], user["email"], u["session_version"])
@@ -779,9 +1018,10 @@ async def change_password(body: PasswordChangeIn, request: Request, response: Re
     _not_for_demo(user)
     if not await db.users.find_one({"id": user["id"], "password_hash": {"$exists": True}}, {"_id": 1}):
         raise HTTPException(400, "You sign in with Google, so there is no NugVio password to change.")
-    await _confirm_password(user, body.current_password, request)
+    old_hash = await _confirm_password(user, body.current_password, request)
     new_hash = await asyncio.to_thread(hash_pw, body.new_password)
-    return await _end_other_sessions(user, request, response, {"password_hash": new_hash})
+    # match: someone holding the old password can't overwrite a reset that finished in between.
+    return await _end_other_sessions(user, request, response, {"password_hash": new_hash}, {"password_hash": old_hash})
 
 @api.post("/account/logout-others")
 async def logout_others(request: Request, response: Response, user: dict = Depends(get_current_user)):
@@ -794,7 +1034,7 @@ async def export_account(user: dict = Depends(get_current_user)):
     await _recover_ops(user["id"])
     data = {}
     for name in await _user_data_collections():
-        if name != "user_sessions":
+        if name not in NOT_EXPORTED:
             data[name] = await db[name].find({"user_id": user["id"]}, {"_id": 0, "user_id": 0, "ops": 0}).to_list(None)
             if name not in USER_COLLECTIONS:     # an old collection: it may hold types JSON doesn't have
                 data[name] = json.loads(json.dumps(data[name], default=str))
@@ -3270,6 +3510,7 @@ async def startup():
     await db.expenses.create_index([("user_id", 1), ("cycle_key", 1)], unique=True,
                                    partialFilterExpression={"cycle_key": {"$exists": True}}, name="recurring_once")
     await db.users.create_index("id")
+    await create_email_indexes(db)
     await db.goals.create_index("user_id")
     await db.debts.create_index("user_id")
     await db.budgets.create_index([("user_id", 1), ("category", 1)], unique=True)
@@ -3277,6 +3518,8 @@ async def startup():
     await db.recurring.create_index("user_id")
     await _sweep_deletions()
     await _recover_ops()
+    if mailer:
+        _in_background(_send_leftover_notices())
     await seed_demo()
     await seed_recurring_demo()
     await seed_investments_demo()

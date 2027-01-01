@@ -34,7 +34,7 @@ class App:
         return r.json()
 
     def get(self, path, code=200, **kw): return self.call("GET", path, code, **kw)
-    def post(self, path, code=200, **json): return self.call("POST", path, code, json=json)
+    def post(self, path, code=200, /, **json): return self.call("POST", path, code, json=json)
     def patch(self, path, code=200, **json): return self.call("PATCH", path, code, json=json)
 
     def db(self, coro):
