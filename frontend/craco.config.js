@@ -79,11 +79,27 @@ let webpackConfig = {
       },
     },
   },
+  jest: {
+    configure: {
+      // Jest doesn't read the webpack alias below, so the same "@/..." shortcut is repeated here.
+      // The other lines point Jest 27 (which predates package "exports") at CommonJS builds.
+      moduleNameMapper: {
+        "^@/(.*)$": "<rootDir>/src/$1",
+        "^axios$": "<rootDir>/node_modules/axios/dist/node/axios.cjs",
+        "^react-router/dom$": "<rootDir>/node_modules/react-router/dist/development/dom-export.js",
+        "^react-router-dom$": "<rootDir>/node_modules/react-router-dom/dist/index.js",
+      },
+    },
+  },
   webpack: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
     },
-    configure: (webpackConfig) => {
+    configure: (webpackConfig, { env }) => {
+      // Security: don't publish source maps (our original source) with production builds.
+      if (env === "production") {
+        webpackConfig.devtool = false;
+      }
 
       // Add ignored patterns to reduce watched directories
         webpackConfig.watchOptions = {
