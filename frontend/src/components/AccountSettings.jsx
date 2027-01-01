@@ -59,7 +59,7 @@ export default function AccountSettings() {
     const data = await run(() => api.post("/account/delete", { confirm: del.word, password: del.password }), "Couldn't delete your account. Nothing may have been removed yet, so please try again.");
     if (!data) return;
     await logout();
-    toast.success("Your account and its data were deleted");
+    toast.success(data.complete === false ? "Your account is closed. The last of its data will be removed automatically." : "Your account and its data were deleted");
     nav("/");
   };
 

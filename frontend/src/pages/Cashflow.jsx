@@ -12,6 +12,12 @@ const STATUS = {
   unknown: { cls: "nudge-blue", title: "Add your income to see if the month is covered" },
 };
 
+const dueText = (e) => {
+  if (e.status === "due_today") return "Due today";
+  if (!e.overdue) return showDate(e.date);
+  return e.type === "income" ? `Was due ${showDate(e.due)}. Not counted until you post it in Recurring.` : `Was due ${showDate(e.due)}. Post it if it's paid.`;
+};
+
 const Line = ({ label, value, strong }) => (
   <div className={`flex justify-between gap-4 py-1.5 text-sm ${strong ? "font-bold border-t border-[var(--border)] mt-1 pt-2.5" : ""}`}>
     <span>{label}</span><span>{value}</span>
@@ -47,6 +53,7 @@ export default function Cashflow() {
           )}
           <div className="mt-4 max-w-md">
             <Line label="Expected income" value={m.expected_income == null ? "Not set" : inr(m.expected_income)} />
+            {m.overdue_income > 0 && <Line label="Overdue income (not counted)" value={inr(m.overdue_income)} />}
             <Line label="Recurring bills" value={inr(m.bills)} />
             {m.debt_payments > 0 && <Line label="Minimum debt payments" value={inr(m.debt_payments)} />}
             <Line label={`Everyday spending (${inr(d.avg_daily_spend)} a day)`} value={inr(m.everyday)} />
@@ -99,7 +106,7 @@ export default function Cashflow() {
             <div key={i} className="flex items-center justify-between gap-3 py-2 border-b border-[var(--border)]">
               <div className="min-w-0">
                 <div className="text-sm font-semibold truncate">{e.name}</div>
-                <div className="text-xs text-[var(--ink-soft)]">{e.overdue ? `Was due ${showDate(e.due)}. Post it if it's paid.` : showDate(e.date)} · {e.category}</div>
+                <div className="text-xs text-[var(--ink-soft)]">{dueText(e)} · {e.category}</div>
               </div>
               <div className="font-bold whitespace-nowrap" style={{ color: e.type === "income" ? "#15803D" : "inherit" }}>{e.type === "income" ? "+" : "−"}{inr(e.amount)}</div>
             </div>

@@ -266,3 +266,33 @@ test("the landing page doesn't advertise vouchers or a paid plan that don't exis
   expect(text()).toContain("partner vouchers aren't available yet");
   expect(container.querySelector('#pricing a[href="/signup"]').textContent).toBe("Start free");
 });
+
+test("overdue income is shown as not counted", async () => {
+  serve({ "/cashflow/predict": { ...FORECAST, month_check: { ...FORECAST.month_check, overdue_income: 10000 },
+    upcoming: [{ name: "Stipend", amount: 5000, type: "income", category: "Salary", date: "2027-01-02", due: "2026-11-10", overdue: true, status: "overdue" }] } });
+  await render(<Cashflow />);
+  expect($("month-check").textContent).toContain("Overdue income (not counted)₹10,000");
+  expect($("cashflow-upcoming").textContent).toContain("Was due 10 Nov 2026. Not counted until you post it");
+});
+
+test("posting sends the due date, and an EMI can be matched to its debt", async () => {
+  const Recurring = require("@/pages/Recurring").default;
+  const emi = { id: "r1", name: "Bike EMI", amount: 2000, category: "EMI", frequency: "monthly", next_due: "2027-01-05", active: true, type: "expense" };
+  serve({ "/recurring": { items: [emi], monthly_committed: 2000 }, "/debts": [{ id: "d1", name: "Bike loan" }, { id: "d2", name: "Card" }] });
+  api.post.mockResolvedValue({ data: { expense: { amount: 2000 }, next_due: "2027-02-05", already_posted: true } });
+  api.patch.mockResolvedValue({ data: { ok: true } });
+  await render(<Recurring />);
+  await click($("rec-post-r1"));
+  expect(api.post).toHaveBeenCalledWith("/recurring/r1/post", { due: "2027-01-05" });
+  expect(toast.info).toHaveBeenCalledWith(expect.stringContaining("already in your transactions"));
+  await type($("rec-debt-r1"), "d2");
+  expect(api.patch).toHaveBeenCalledWith("/recurring/r1", { debt_id: "d2" });
+});
+
+test("the tax page lists what the estimate assumes", async () => {
+  const Tax = require("@/pages/Tax").default;
+  api.post.mockResolvedValue({ data: { new_regime_tax: 0, old_regime_tax: 0, recommended: "new", savings: 0, note: "n", assumptions: ["You are under 60."] } });
+  await render(<Tax />);
+  await click($("tax-estimate"));
+  expect($("tax-assumptions").textContent).toContain("You are under 60.");
+});

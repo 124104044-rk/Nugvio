@@ -14,7 +14,7 @@ export default function Tax() {
   const [busy, setBusy] = useState(false);
 
   const estimate = async () => {
-    if (!(parseFloat(income) >= 0)) { toast.error("Enter your yearly income, like 1200000."); return; }
+    if (!(parseFloat(income) >= 0)) { toast.error("Enter your yearly salary, like 1200000."); return; }
     setBusy(true);
     const data = await attempt(() => api.post("/tax/estimate", {
       annual_income: parseFloat(income), regime: "new", // both regimes are always compared
@@ -34,7 +34,7 @@ export default function Tax() {
 
       <div className="grid md:grid-cols-2 gap-5">
         <div className="card p-6" data-testid="tax-form">
-          <label htmlFor="tax-income" className="text-xs text-[var(--ink-soft)]">Yearly income before tax (₹)</label>
+          <label htmlFor="tax-income" className="text-xs text-[var(--ink-soft)]">Yearly salary before tax (₹)</label>
           <input id="tax-income" min="0" data-testid="tax-income" className="input mt-1" type="number" value={income} onChange={e=>setIncome(e.target.value)}/>
           <div className="text-xs text-[var(--ink-soft)] mt-4">Deductions below only count in the old regime.</div>
           <div className="grid sm:grid-cols-3 gap-3 mt-3">
@@ -77,6 +77,12 @@ export default function Tax() {
                 </div>
               </div>
               <div className="mt-4 text-xs text-[var(--ink-soft)]">{result.note}</div>
+              {result.assumptions?.length > 0 && (
+                <div className="mt-3 text-xs text-[var(--ink-soft)]" data-testid="tax-assumptions">
+                  <div className="font-semibold text-[var(--ink)]">This is only right if</div>
+                  <ul className="list-disc pl-4 mt-1 space-y-1">{result.assumptions.map((a) => <li key={a}>{a}</li>)}</ul>
+                </div>
+              )}
             </>
           )}
         </div>

@@ -21,7 +21,7 @@ api.interceptors.request.use((cfg) => {
 
 // Endpoints where a 401 means "wrong credentials / failed exchange", which the
 // calling screen already handles itself — these must not trigger a global logout.
-const CREDENTIAL_ENDPOINTS = ["/auth/login", "/auth/register", "/auth/google/session", "/auth/logout"];
+const CREDENTIAL_ENDPOINTS = ["/auth/login", "/auth/register", "/auth/google/session", "/auth/google/link", "/auth/logout"];
 
 // A 401 on any other call means the session is gone (e.g. token expired mid-use):
 // drop the stale token and tell AuthProvider so the user is sent to /login.

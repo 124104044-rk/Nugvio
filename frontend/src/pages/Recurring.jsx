@@ -14,6 +14,7 @@ export default function Recurring() {
   const page = useLoad("/recurring");
   const data = page.data || EMPTY;
   const load = page.reload;
+  const debts = useLoad("/debts").data || [];
   const [type, setType] = useState("expense");
   const [name, setName] = useState("");
   const [amt, setAmt] = useState("");
@@ -37,10 +38,13 @@ export default function Recurring() {
   const del = async (r) => {
     if (confirmDelete(`"${r.name}"`) && await attempt(() => api.delete(`/recurring/${r.id}`), "Couldn't delete this.")) load();
   };
-  const post = async (id) => {
+  const linkDebt = async (r, debt_id) => { if (await attempt(() => api.patch(`/recurring/${r.id}`, { debt_id }), "Couldn't save the debt for this EMI.")) load(); };
+  const post = async (r) => {
     setBusy(true);
-    const d = await attempt(() => api.post(`/recurring/${id}/post`), "Couldn't add this to your transactions.");
-    if (d) toast.success(`Added ${inr(d.expense.amount)} to transactions. Next: ${showDate(d.next_due)}`);
+    // Sending the date makes a repeat of this tap harmless, e.g. after a lost connection.
+    const d = await attempt(() => api.post(`/recurring/${r.id}/post`, { due: r.next_due }), "Couldn't add this to your transactions.");
+    if (d?.already_posted) toast.info(`This was already in your transactions. Next: ${showDate(d.next_due)}`);
+    else if (d) toast.success(`Added ${inr(d.expense.amount)} to transactions. Next: ${showDate(d.next_due)}`);
     await load();
     setBusy(false);
   };
@@ -116,12 +120,18 @@ export default function Recurring() {
             </div>
             <div className="col-span-2">
               <span className="chip"><span className="tag-dot" style={{background: categoryColor(r.category)}}/>{r.category}</span>
+              {r.category === "EMI" && r.type !== "income" && debts.length > 0 && (
+                <select data-testid={`rec-debt-${r.id}`} aria-label={`Debt that ${r.name} pays`} className="input mt-1 text-xs py-1" value={debts.some((d) => d.id === r.debt_id) ? r.debt_id : ""} onChange={(e) => linkDebt(r, e.target.value)}>
+                  <option value="">Match by name</option>
+                  {debts.map((d) => <option key={d.id} value={d.id}>Pays {d.name}</option>)}
+                </select>
+              )}
             </div>
             <div className="col-span-2 text-sm capitalize flex items-center gap-1"><CalendarDays size={14}/> {r.frequency}</div>
             <div className="col-span-2 text-sm">{showDate(r.next_due)}</div>
             <div className="col-span-1 text-right font-bold" style={{color: r.type === "income" ? "#15803D" : "inherit"}}>{r.type === "income" ? "+" : ""}{inr(r.amount)}</div>
             <div className="col-span-2 flex justify-end gap-1">
-              <button data-testid={`rec-post-${r.id}`} onClick={()=>post(r.id)} disabled={!r.active || busy} className="p-2 rounded-full hover:bg-slate-100" title="Add to transactions now" aria-label={`Add ${r.name} to transactions now`}><Play size={16} color="#2563EB"/></button>
+              <button data-testid={`rec-post-${r.id}`} onClick={()=>post(r)} disabled={!r.active || busy} className="p-2 rounded-full hover:bg-slate-100" title="Add to transactions now" aria-label={`Add ${r.name} to transactions now`}><Play size={16} color="#2563EB"/></button>
               <button data-testid={`rec-toggle-${r.id}`} onClick={()=>toggle(r)} className="p-2 rounded-full hover:bg-slate-100" title={r.active?"Pause":"Resume"} aria-label={`${r.active ? "Pause" : "Resume"} ${r.name}`}>
                 {r.active ? <Pause size={16}/> : <Play size={16} color="#16A34A"/>}
               </button>

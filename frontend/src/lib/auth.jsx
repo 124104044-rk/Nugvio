@@ -76,22 +76,20 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
 
-  const login = async (email, password) => {
-    const { data } = await api.post("/auth/login", { email, password });
+  // The server answers for the token when there is one. So each sign-in must replace whatever the
+  // last person on this browser left: a new token, or none for Google (its session is a cookie).
+  const signedIn = (data) => {
     if (data.token) localStorage.setItem(TOKEN_KEY, data.token);
+    else localStorage.removeItem(TOKEN_KEY);
     localStorage.setItem(SESSION_HINT_KEY, "1");
     setAuthError(null);
     setUser(data);
     return data;
   };
-  const register = async (name, email, password) => {
-    const { data } = await api.post("/auth/register", { name, email, password });
-    if (data.token) localStorage.setItem(TOKEN_KEY, data.token);
-    localStorage.setItem(SESSION_HINT_KEY, "1");
-    setAuthError(null);
-    setUser(data);
-    return data;
-  };
+  const login = async (email, password) => signedIn((await api.post("/auth/login", { email, password })).data);
+  const googleSession = async (session_id) => signedIn((await api.post("/auth/google/session", { session_id })).data);
+  const linkGoogle = async (link_token, password) => signedIn((await api.post("/auth/google/link", { link_token, password })).data);
+  const register = async (name, email, password) => signedIn((await api.post("/auth/register", { name, email, password })).data);
   const logout = async () => {
     try { await api.post("/auth/logout"); } catch {}
     localStorage.removeItem(TOKEN_KEY);
@@ -101,7 +99,7 @@ export function AuthProvider({ children }) {
   const refresh = useCallback(() => load(), [load]);
 
   return (
-    <AuthCtx.Provider value={{ user, authError, login, register, logout, refresh, setUser }}>
+    <AuthCtx.Provider value={{ user, authError, login, register, googleSession, linkGoogle, logout, refresh, setUser }}>
       {children}
     </AuthCtx.Provider>
   );
