@@ -258,3 +258,11 @@ test("a setting that fails to save goes back to what it was", async () => {
   expect($("toggle-risk_alerts").getAttribute("aria-pressed")).toBe("true");
   expect(toast.error).toHaveBeenCalled();
 });
+
+test("the landing page doesn't advertise vouchers or a paid plan that don't exist", async () => {
+  const Landing = require("@/pages/Landing").default;
+  await render(<Landing />);
+  expect(text()).not.toMatch(/Premium|₹199|14 days|Amazon|BookMyShow|Myntra|IRCTC/);
+  expect(text()).toContain("partner vouchers aren't available yet");
+  expect(container.querySelector('#pricing a[href="/signup"]').textContent).toBe("Start free");
+});

@@ -13,7 +13,8 @@
 | `b9a0c42` | Money maths, forecast, message import, account tools (backend) |
 | `5684f14` | The same features on screen; errors and Retry everywhere |
 | `2b457c4` | Health score fix, dark mode, phone layout, browser walk |
-| this one | Documentation |
+| `c50a29f` | Documentation |
+| next | Landing page no longer advertises vouchers, a paid plan or a trial |
 
 ### Bugs fixed
 - The forecast assumed a ₹30,000 bank balance and other made-up figures for people with no data.
@@ -31,7 +32,7 @@
 | Check | Result |
 |---|---|
 | Backend, including races on a real MongoDB 9.0 | 471 passed |
-| Frontend | 75 passed |
+| Frontend | 76 passed |
 | Production build with warnings as errors | Passed. First download 118 kB, was 248 kB |
 | Browser walk: 17 pages × desktop, dark mobile, new user; 8 flow checks | 0 problems |
 | Older live API tests, one at a time, local server | 38 passed, **1 failed**: `/insights/summary` doesn't exist. Not caused by this work |
@@ -45,12 +46,11 @@ Not tested: Google sign-in, real Gemini answers, real phones, Render's proxy, re
 3. Health score for a new user starts around 40 because "no debts" and "no budgets broken" score full marks. Changing it is a product decision.
 4. Health score's debt part uses a fixed ₹5,00,000 scale, not income.
 5. Quiz scores are sent by the browser, so points could be faked. Harmless until points have real value.
-6. `pages/Landing.jsx` still advertises vouchers and a ₹199 plan with a 14-day trial. Neither exists.
+6. The Rewards page still lists sample vouchers, with a note that none are delivered yet.
 7. Unused frontend libraries could be removed.
 8. Tax slabs came from secondary websites, not the Income Tax Department. Confirm them, and update them each year.
 
 ## Decisions for the owner
-- What should the landing page promise?
 - Is there an email provider you want to use, and a budget for it?
 - Build `/insights/summary`, or drop its test?
 
