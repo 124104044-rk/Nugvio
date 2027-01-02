@@ -55,8 +55,9 @@ def test_second_try_returns_the_first_record(app, path):  # noqa: F811
     key, body = new_key(), CREATES[path]
     first, second = send(app, path, body, key), send(app, path, body, key)
     assert first == second and first["id"] and not {"request_id", "request_hash", "_id"} & set(first)
-    send(app, path, body, new_key())                                     # a new action is a new record
-    send(app, path, body, None)                                          # an older website sends no key
+    other = {**body, "name": "Other"} if path == "/assets" else body      # the same account twice is refused
+    send(app, path, other, new_key())                                    # a new action is a new record
+    send(app, path, {**other, "name": "Third"} if path == "/assets" else body, None)                                         # an older website sends no key
     assert app.db(app.server.db[COLLECTION.get(path, path[1:])].count_documents({"user_id": app.uid})) == 3
 
 

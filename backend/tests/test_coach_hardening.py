@@ -390,11 +390,16 @@ def test_savings_rate_and_goal_savings_are_labelled_apart(coach):
 def test_coach_records_todays_health_snapshot_like_before(coach):
     server, c, h, gem, uid = coach
     assert asyncio.run(server.db.health_snapshots.count_documents({"user_id": uid})) == 0
+    _chat(c, h, QUESTION)                                   # nothing recorded: no score is made up or saved
+    assert asyncio.run(server.db.health_snapshots.count_documents({"user_id": uid})) == 0
+    for path, body in (("expenses", {"description": "Lunch", "amount": 200, "category": "Food"}), ("budgets", {"category": "Food", "monthly_limit": 900}),
+                       ("goals", {"title": "Trip", "target_amount": 900, "target_date": "2099-01-01"})):
+        assert c.post(f"/api/{path}", json=body, headers=h).status_code == 200
     _chat(c, h, QUESTION)
     snaps = asyncio.run(server.db.health_snapshots.find({"user_id": uid}, {"_id": 0}).to_list(5))
     assert len(snaps) == 1
-    assert snaps[0]["date"] == server.now_utc().date().isoformat()
-    assert set(snaps[0]["components"]) == {k for k, *_ in server.SCORE_COMPONENTS}
+    assert snaps[0]["date"] == server.today_ist().isoformat()
+    assert set(snaps[0]["components"]) == {k for k, *_ in server.SCORE_COMPONENTS} - {"investments"}
     _chat(c, h, QUESTION)                                   # same day: updated, not duplicated
     assert asyncio.run(server.db.health_snapshots.count_documents({"user_id": uid})) == 1
 
