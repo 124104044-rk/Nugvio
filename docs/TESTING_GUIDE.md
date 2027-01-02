@@ -48,7 +48,7 @@ npm install --no-save playwright
 ```bash
 npx playwright install chromium
 ```
-Start the backend on port 8099 with a throwaway `DB_NAME`, `CORS_ORIGINS=http://127.0.0.1:4173` and no Gemini key. Make the production build above, then from `frontend/`:
+It signs up a new person, loses answers on purpose, and looks at a 320-pixel phone. Start the backend on port 8099 with a throwaway `DB_NAME`, `CORS_ORIGINS=http://127.0.0.1:4173` and no Gemini key. Make the production build above, then from `frontend/`:
 ```bash
 node e2e/smoke.js
 ```
@@ -56,6 +56,13 @@ Pictures of every page go to `frontend/e2e/shots/`. Requests meant for the live 
 
 ### Email
 Tests never send email. `tests/test_email_recovery.py` uses a pretend mailbox (`Outbox`) and a pretend provider website.
+
+### Is an error a real one?
+- `52 skipped` or similar without `NUGVIO_TEST_MONGO_URL`: normal. Those tests need a real database.
+- Two warnings about a deprecated name come from a library, not from NugVio.
+
+### Going up and down a version
+Before launch the move itself was tested: the live version made an account and records, the new version opened the same database, then the live version again. Repeat this on staging when the database changes. Copy the old code with `git archive` into another folder, and give both versions the same throwaway `DB_NAME`.
 
 ## Writing a test
 

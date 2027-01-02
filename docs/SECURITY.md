@@ -18,6 +18,12 @@ Secrets live only in Render's environment settings. Never commit `.env` files, k
 | One visitor | 30 code requests and 60 code tries an hour | `email_codes.py` |
 | Cookie-only changes from unknown websites | refused | `_block_cross_site` |
 | Coach | 5 answers a day, 1,000 characters a message | `server.py` |
+| Requests from one user | 300 a minute | `request_limiter` |
+| New accounts from one address | 60 an hour | `register_limiter` |
+| Size of one request | 256 KB | `BodyLimitMiddleware` |
+| Records per user | 50 to 100 goals, debts, bills and so on | `LIMITS` |
+| Websites that may use the API with a login | only those in `CORS_ORIGINS`; `*` is ignored | `allowed_origins` |
+| API documentation page | off, unless `ENABLE_API_DOCS=1` | `server.py` |
 | Website security policy | only our own scripts; connects only to our backend | `frontend/vercel.json` |
 | API answers | never cached by browsers | `SecurityHeadersMiddleware` |
 | Account deletion and password change | ask for the password again, with the same guess limit | `_confirm_password` |
@@ -26,7 +32,7 @@ Adding an outside service (analytics, images, another API) means adding its addr
 
 ## Privacy
 
-- **Coach:** the question, recent chat and a summary of the user's finances go to Google Gemini. Email and password don't. The Coach page says this.
+- **Coach:** the question, recent chat and a summary of the user's finances go to Google Gemini. Email and password don't. **Nothing is sent before the user says yes** and confirms being 18 or older. The server checks this, not only the page. "Stop sharing" on the Coach page takes it back. Google's free service may use and read what it gets, so real users need a billed project: [PRIVACY_AND_REGULATION.md](PRIVACY_AND_REGULATION.md).
 - **Pasted messages:** the text is read once and not stored or logged. Only the items the user saves are kept. A website can't read SMS by itself.
 - **Hide amounts** covers the screen only. It doesn't encrypt anything.
 - **Export** leaves out the password hash and session tokens.
@@ -34,7 +40,7 @@ Adding an outside service (analytics, images, another API) means adding its addr
 
 ## Known limits
 
-1. **Login counters are in memory.** They reset when the server restarts, and each server process counts separately. Keep one process: if you upgrade the Render plan, add `--workers 1` to the start command, because Render can set `WEB_CONCURRENCY` and start several.
+1. **Login and speed counters are in memory.** They reset when the server restarts, and each server process counts separately. Keep one process: if you upgrade the Render plan, add `--workers 1` to the start command, because Render can set `WEB_CONCURRENCY` and start several.
 2. **The visitor's address** is read from `X-Forwarded-For` only when the connection comes from a trusted proxy. The default is Cloudflare's published addresses plus private networks (Render's router); change it with `TRUSTED_PROXIES`. That Render looks like this comes from community reports, not official documentation, so it **must be checked in staging**. If Render's router had a public address, all visitors would share one login limit. Cloudflare's list can change: compare it with cloudflare.com/ips once a year.
 3. **The token is in `localStorage`**, where a malicious script could read it. The security policy is the main defence.
 4. **Older accounts have unconfirmed emails**, and so do new ones while email is off. See "Email codes".
@@ -75,9 +81,19 @@ has just proved that Google account too. A reset alone never connects Google. Th
 | Reading logs | Codes, addresses and provider replies are never logged |
 | Flooding | The limits above, and a daily total that keeps you inside the free plan |
 
-**Older accounts** keep working with no change and no deadline. Settings offers "Confirm your email". If someone resets the password of an account that
-was never confirmed, the page tells them that another person may have created it and added things. Nothing is deleted or merged for them.
-A code proves someone can read the mailbox, so a stolen mailbox can still reset the password. That is true of every site with email recovery.
+**Older accounts** (made before email codes, or while email is off) keep working with no change and no deadline. But we don't know that their email belongs to the person
+who entered the data: a stranger may have typed it. So **a code sent to that address never opens or resets such an account**. The email explains this instead.
+
+| Situation | What happens |
+|---|---|
+| They know the password | Log in, then Settings → "Confirm your email". From then on, reset by email works |
+| They use Google on that account already | Keeps working |
+| They forgot the password and never confirmed | **No way in.** Safe, but hard on a real owner |
+
+Before switching email on: announce it, and ask people to confirm in Settings first. No change to the database is needed, and switching email off again undoes it.
+**A decision for the owner:** later, someone who proves the mailbox could *start fresh*: the old account is set aside unopened, and they get an empty one. Not built, because it makes old records unreachable. Never reset such an account by hand because someone asks: you can't tell who they are.
+
+A code proves someone can read the mailbox, so a stolen mailbox can still reset a confirmed account. That is true of every site with email recovery.
 
 The code is in `email_codes.py` (rules), `emailer.py` (providers and wording) and "EMAIL CODES" in `server.py`.
 

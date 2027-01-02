@@ -1,5 +1,7 @@
 # NUGVIO — COMPETITION DEPLOYMENT CHECKPOINT
 
+> History, from the competition. For today's steps, read docs/DEPLOYMENT_AND_ROLLBACK.md.
+
 ## Goal
 
 Get a public live URL for the competition as quickly as possible.

@@ -22,7 +22,8 @@ The browser never talks to the database or to Gemini. Only the backend does, so 
 | `backend/server.py` | All API routes, the Coach, and demo data |
 | `backend/finance.py` | Money maths with no database: tax, debts, SIPs, forecast, categories |
 | `backend/txn_import.py` | Reads pasted bank/UPI messages |
-| `backend/security.py` | Login limits, password rules, visitor address, response headers |
+| `backend/security.py` | Login, speed and size limits, password rules, visitor address, response headers |
+| `backend/email_codes.py`, `emailer.py` | Email codes, and the companies that send them (off) |
 | `backend/tests/` | Backend tests |
 | `frontend/src/pages/` | One file per screen |
 | `frontend/src/components/` | Pieces shared by screens (`AppShell` is the menu and header) |
@@ -33,11 +34,11 @@ The browser never talks to the database or to Gemini. Only the backend does, so 
 
 ## One request, step by step: adding "Chai 20"
 
-1. `Expenses.jsx` splits the text into "Chai" and 20, then calls `api.post("/expenses", …)`.
-2. `lib/api.js` adds the address of the backend and your login token.
+1. `Expenses.jsx` splits the text into "Chai" and 20, then calls `postOnce("/expenses", …)`.
+2. `lib/postOnce.js` adds a retry key. `lib/api.js` adds the address of the backend and your login token.
 3. FastAPI finds `@api.post("/expenses")` in `server.py`. `get_current_user` checks the token first.
 4. `ExpenseIn` checks the data: amount above 0, description not blank, date real. Bad data gets a 422 error.
-5. The route picks the category (`categorize` in `finance.py`), then stores the record in MongoDB **with your `user_id`**.
+5. The route picks the category (`categorize` in `finance.py`), then stores the record in MongoDB **with your `user_id`** and the retry key. If the same key comes again, it returns the saved record.
 6. The page reloads the list.
 
 Every database query includes `user_id`. That is what stops one person seeing another's money. Keep it in every query you add.
@@ -49,13 +50,18 @@ Read new fields with a default: `r.get("type")`, not `r["type"]`.
 
 | Collection | One record is |
 |---|---|
-| `users` | a person: email, password hash, NugPoints, streak, `session_version` |
+| `users` | a person: email, password hash, NugPoints, badges, streak, `session_version`, `coach_ok_at` (when they let the Coach use Gemini) |
 | `user_sessions` | one Google sign-in |
 | `expenses` | one transaction, income included (`type`) |
 | `recurring` | a repeating bill or income: `next_due`, `due_day`, `type` |
 | `budgets`, `goals`, `contributions`, `debts`, `debt_payments`, `assets`, `holdings`, `sips` | as named |
 | `coach_messages` | one Coach question or answer |
+| `email_codes`, `email_limits` | codes waiting to be used, and how many were asked for. They empty themselves |
+| `deleted_accounts` | ids of deleted accounts, no names |
 | `lesson_progress`, `nug_events`, `health_snapshots` | lessons done, points history, daily scores |
+
+Indexes are made at start-up (`startup` in `server.py`). The unique ones stop duplicates: one account per email, one budget per category, one transaction per
+imported message (`import_once`), per due date (`recurring_once`) and per retry key (`request_once`), and one Coach answer per question (`coach_request_once`).
 
 If you add a collection with personal data, add it to `USER_COLLECTIONS` in `server.py`. Export and deletion use that list, and a test fails if you forget.
 
@@ -70,10 +76,11 @@ See `contribute`, `redeem`, `pay_debt` and `_claim_cycle`. `test_features.py` fi
 
 ### When the server stops halfway
 Some actions need several saves. Two patterns keep them correct:
+- **Lost answers.** The browser sends the same retry key again. New records store it under a unique index (`_create_once`); goals, debts and points keep the newest keys inside the record itself, added in the same step as the change.
 - **Same key, same result.** Posting a recurring item saves the transaction first, with a key made of the item and its due date. That key can exist once. Only then does the due date move. A retry finds the transaction and just moves the date (`_post_cycle`).
 - **A note inside the first save.** Adding to a goal changes the goal and stores a note (`ops`) in the same step. Points, history and the contribution list follow from the note, which is then removed. Leftover notes are finished when the page opens or the server starts (`_finish_op`, `_recover_ops`).
 
-`test_money_consistency.py` breaks the database at each step to prove both.
+`test_money_consistency.py` and `test_retry_safety.py` break the database at each step to prove this.
 
 ## Sign-in
 
@@ -86,6 +93,7 @@ More in [SECURITY.md](SECURITY.md).
 
 ## AI Coach
 
+0. Nothing happens until the user has agreed once to share with Google (`_coach_allowed`).
 1. The page sends the question with a `request_id`. "Try again" sends the same id, so the same question isn't answered or counted twice.
 2. The backend checks the daily allowance (5 answers, resets at midnight India time).
 3. `_coach_snapshot` builds a text summary of the user's recorded numbers. Anything missing is written as NOT RECORDED, and the instructions forbid guessing it.
@@ -105,11 +113,13 @@ because users must know who receives their data. Allowance, snapshot, saving and
 | Feature | Rule |
 |---|---|
 | 30-day forecast | Balance from Net Worth (Bank, Cash, Savings) + expected income − recurring bills − minimum debt payments − average everyday spending. Unknown income or balance is shown as unknown |
+| Until payday | Balance − bills and debt payments due before the next income − everyday spending for those days. "Tight" is under ₹1,000 left. Without a balance or a payday it says what is missing instead of guessing |
 | Overdue income | Due before today and not posted. Shown, never added. Later dates of the same income still count as expected. Overdue *bills* are still counted, because they are probably still owed |
 | EMIs and debts | Each recurring EMI covers only the debt it pays: the one you chose, else the same name, else a fitting name with the same amount (within 5%). If unsure, both are counted and a note says so |
 | Month check | Expected income compared with everything going out in the next 30 days |
-| Emergency target | Average essential spending (up to 3 months) × months chosen |
-| Health score | Savings 25, Spending 20, Debt 20, Emergency fund 15, Investments 10, Discipline 10. It is NugVio's own score, not a credit score |
+| Emergency target | Average essential spending (up to 3 months) × months chosen (3 to 12) |
+| Goals that fit | Income − bills − debts − everyday spending, compared with what all goals need each month. An estimate |
+| Health score | Savings 25, Spending 20, Debt 20, Emergency fund 15, Investments 10, Discipline 10. Only parts with something recorded count, scaled to 100. Fewer than 3 parts: no score. It is NugVio's own score, not a credit score |
 | Tax | See "Tax rules" below |
 | SIP illustration | The user's own assumed return, compounded monthly. Not a forecast |
 

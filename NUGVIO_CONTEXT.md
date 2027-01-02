@@ -1,5 +1,7 @@
 # NUGVIO — PROJECT CONTEXT
 
+> The idea behind NugVio. For what is built today, read docs/COMPLETION_MATRIX.md.
+
 ## WHAT IS NUGVIO?
 
 NUGVIO is an AI-powered personal Financial Operating System for young adults.

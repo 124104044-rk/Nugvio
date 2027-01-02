@@ -15,4 +15,5 @@ NugVio is educational. It is not registered with SEBI, and it doesn't move money
 
 - [How it is built](docs/ARCHITECTURE.md) · [API](docs/API_REFERENCE.md) · [Testing](docs/TESTING_GUIDE.md)
 - [Security and privacy](docs/SECURITY.md) · [Going live and undoing it](docs/DEPLOYMENT_AND_ROLLBACK.md)
-- [Progress and next steps](docs/DEVELOPMENT_PROGRESS.md) · [Later ideas](docs/FUTURE_IDEAS.md)
+- [Progress and next steps](docs/DEVELOPMENT_PROGRESS.md) · [What is finished](docs/COMPLETION_MATRIX.md) · [Known issues](docs/KNOWN_ISSUES.md) · [Later ideas](docs/FUTURE_IDEAS.md)
+- [Privacy and regulation](docs/PRIVACY_AND_REGULATION.md) · [Handover for the next developer or AI agent](docs/AGENT_HANDOVER.md)

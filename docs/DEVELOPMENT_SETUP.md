@@ -1,6 +1,6 @@
 # Running NugVio on your computer
 
-You need [Python 3.13](https://www.python.org/downloads/) and [Node.js 22](https://nodejs.org/) (the versions this was tested with), Git, and
+You need [Python 3.13](https://www.python.org/downloads/) and [Node.js 22](https://nodejs.org/) (the versions this was tested with; Python must be 3.10 or newer), Git, and
 [MongoDB Community Server](https://www.mongodb.com/try/download/community) running locally.
 
 **Never use the production database address on your computer.** One wrong click would change real people's records.
@@ -83,11 +83,13 @@ Open http://localhost:3000 and sign in to the demo with `demo@nugvio.in` / `Nugv
 |---|---|---|---|
 | `MONGO_URL`, `DB_NAME` | backend | yes | Which database. **Secret** |
 | `JWT_SECRET` | backend | yes | Signs logins. Changing it signs everyone out. **Secret** |
-| `CORS_ORIGINS` | backend | yes in production | Websites allowed to use the API, separated by commas. With `*`, the cross-site protection is off |
+| `CORS_ORIGINS` | backend | yes in production | Websites allowed to use the API, separated by commas. `*` is ignored: without an address, only `http://localhost:3000` works |
 | `GEMINI_API_KEY` | backend | for the Coach | **Secret** |
 | `GEMINI_MODEL`, `GEMINI_THINKING_LEVEL` | backend | no | Override the Coach model settings |
 | `COACH_DAILY_LIMIT`, `COACH_DEMO_DAILY_LIMIT` | backend | no | Answers per day (5 and 50) |
 | `TRUSTED_PROXIES` | backend | no | Proxies allowed to report the visitor's address. Default `private,cloudflare`, meant for Render. Also accepts networks such as `203.0.113.0/24`, or `none` |
+| `ENABLE_API_DOCS` | backend | no | `1` shows `/docs`. Only on your own computer |
+| `PYTHON_VERSION` | Render | yes | `3.13.18`. Render reads it to choose Python |
 | `EMAIL_PROVIDER` | backend | no | `resend` (chosen) or `brevo`. **Leave it unset** until the owner approves: then no email is ever sent |
 | `EMAIL_API_KEY`, `EMAIL_FROM` | backend | with a provider | The provider's key (**secret**) and the sender address you verified there |
 | `EMAIL_DAILY_LIMIT` | backend | no | Most emails a day. Default 90 (Resend) or 280 (Brevo), just inside the free plans |
