@@ -88,7 +88,7 @@ Open http://localhost:3000 and sign in to the demo with `demo@nugvio.in` / `Nugv
 | `GEMINI_MODEL`, `GEMINI_THINKING_LEVEL` | backend | no | Override the Coach model settings |
 | `COACH_DAILY_LIMIT`, `COACH_DEMO_DAILY_LIMIT` | backend | no | Answers per day (5 and 50) |
 | `TRUSTED_PROXIES` | backend | no | Proxies allowed to report the visitor's address. Default `private,cloudflare`, meant for Render. Also accepts networks such as `203.0.113.0/24`, or `none` |
-| `EMAIL_PROVIDER` | backend | no | `resend` or `brevo`. Not set: no email is ever sent |
+| `EMAIL_PROVIDER` | backend | no | `resend` (chosen) or `brevo`. **Leave it unset** until the owner approves: then no email is ever sent |
 | `EMAIL_API_KEY`, `EMAIL_FROM` | backend | with a provider | The provider's key (**secret**) and the sender address you verified there |
 | `EMAIL_DAILY_LIMIT` | backend | no | Most emails a day. Default 90 (Resend) or 280 (Brevo), just inside the free plans |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | backend | no | The public demo account. It has no special powers |

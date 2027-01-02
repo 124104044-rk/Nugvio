@@ -1,7 +1,7 @@
 # Progress (read this first when resuming)
 
 **Branch:** `dev/autonomous-sprint`, started from `integration/security-coach` at `d25acdd`.
-**Latest code commit:** `454e101`. The results below were measured on it. Anything after it is documentation only (check with `git log -1 -- backend frontend`).
+**Latest code commit:** `103de00`. The results below were measured on it, except where a row says otherwise. Anything after it is documentation only (check with `git log -1 -- backend frontend`).
 **Live site:** unchanged. Nothing was merged or deployed.
 
 ## Done
@@ -18,6 +18,7 @@
 | `210dd42` | Independent review repairs, backend |
 | `b9c6446`, `b397be4` | Independent review repairs, website |
 | `cb2f4ea`, `454e101` | Email verification and password recovery (email itself is off) |
+| `103de00` | Resend made ready; email-off state tested end to end |
 
 ## Email verification and password recovery
 
@@ -42,6 +43,15 @@ Providers (`emailer.py`): Resend and Brevo. Comparison and steps: DEPLOYMENT_AND
 
 Also fixed: a password change started with the old password can no longer overwrite a reset that finished meanwhile.
 To check that the tests work, five protections were removed one at a time. Four were caught. The fifth (single use) was hidden by other safeguards, so it now has its own test.
+
+### Resend: ready, switched off
+
+**Owner's decision (January 2027):** Resend is the provider. The domain comes after essential development and security testing. Email stays off in every deployed environment until the owner approves it.
+
+- `103de00`: a retry after "still being handled" (409) uses the same key, so it can't send twice. Waiting times asked for by the provider are respected, up to 10 seconds. The startup log says whether email is on.
+- Tested with a fake Resend: configuration, sign-up, reset and the notice, through the real Resend code.
+- Tested with email off: password and Google sign-in, connecting Google, password change and sign-up all work. Every code route answers 503 and nothing is sent.
+- Tested switching it off again: nobody is locked out.
 
 ## Independent review (Codex, of `6bf6b00`)
 
@@ -78,13 +88,13 @@ One choice to review in 6: income due *today* still counts as expected, and is l
 
 | Check | Command | Result |
 |---|---|---|
-| Backend, with failures and races on a real local MongoDB 9.0 | `NUGVIO_TEST_MONGO_URL=mongodb://127.0.0.1:27017 python -m pytest` | 621 passed |
-| Backend, memory only | `python -m pytest` | 597 passed, 24 skipped (the skipped ones need MongoDB) |
+| Backend, with failures and races on a real local MongoDB 9.0 | `NUGVIO_TEST_MONGO_URL=mongodb://127.0.0.1:27017 python -m pytest` | 626 passed |
+| Backend, memory only | `python -m pytest` | 602 passed, 24 skipped (the skipped ones need MongoDB) |
 | Frontend | `yarn test:ci` | 89 passed |
-| Production build, warnings as errors | `CI=true REACT_APP_BACKEND_URL=https://nugvio.onrender.com yarn build` | Passed |
+| Production build, warnings as errors | `CI=true REACT_APP_BACKEND_URL=https://nugvio.onrender.com yarn build` | Passed at `a1c122e`; the website hasn't changed since |
 | Older live API tests, local server | see TESTING_GUIDE.md | 41 passed |
 | Browser walk, local server | `node e2e/smoke.js` | 0 problems |
-| Browser walk with a pretend mailbox: sign-up, reset, other device signed out, notice | by hand, local server | 8 of 8 passed |
+| Browser walk with a pretend mailbox: sign-up, reset, other device signed out, notice | by hand, local server | 8 of 8 passed at `a1c122e` |
 | Restart during a deletion, local server | by hand | Finished at startup |
 
 The new tests were also run against the old code: the ones for each finding failed there.
@@ -95,8 +105,19 @@ Not tested: real email delivery, real Google sign-in, real Gemini answers, real 
 
 1. **Staging check of the visitor address on Render** (finding 2).
 2. **Staging check of real Google sign-in**, including connecting a password account (findings 1 and 3).
-3. **Switching email on**, for people who forgot their password. Needs a domain and a free provider account, both yours to create. Then a staging check of real delivery.
-4. Comparing a few salaries with the official tax calculator.
+3. Comparing a few salaries with the official tax calculator.
+
+## Deferred launch milestones (email)
+
+Postponed by the owner. Going live without them is possible, with email off and the limits below.
+
+- [ ] **Register a domain** (costs money, needs the owner)
+- [ ] Create a free Resend account and a sending-only key (the owner)
+- [ ] Add and verify the DNS records
+- [ ] **Test real email delivery** on staging, including Gmail, Outlook and spam folders
+- [ ] Owner approves switching email on in production
+
+Until then: new emails aren't verified, a forgotten password can't be reset, someone who registers your address first blocks it for you (they can't get into your account), and sign-up says when an email is already registered.
 
 ## Not done
 
@@ -112,8 +133,7 @@ Not tested: real email delivery, real Google sign-in, real Gemini answers, real 
 10. Tax rules need a review after every Budget.
 
 ## Decisions for the owner
-- Resend or Brevo? And which domain should emails come from? Resend is suggested.
 - Should older accounts have to confirm their email some day? Today it is optional.
 
 ## Next action
-Set up staging and work through the checklist in [DEPLOYMENT_AND_ROLLBACK.md](DEPLOYMENT_AND_ROLLBACK.md).
+The final development master prompt from the owner. Before launch: set up staging and work through the checklist in [DEPLOYMENT_AND_ROLLBACK.md](DEPLOYMENT_AND_ROLLBACK.md).

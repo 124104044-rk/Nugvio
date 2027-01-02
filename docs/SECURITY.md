@@ -38,7 +38,7 @@ Adding an outside service (analytics, images, another API) means adding its addr
 2. **The visitor's address** is read from `X-Forwarded-For` only when the connection comes from a trusted proxy. The default is Cloudflare's published addresses plus private networks (Render's router); change it with `TRUSTED_PROXIES`. That Render looks like this comes from community reports, not official documentation, so it **must be checked in staging**. If Render's router had a public address, all visitors would share one login limit. Cloudflare's list can change: compare it with cloudflare.com/ips once a year.
 3. **The token is in `localStorage`**, where a malicious script could read it. The security policy is the main defence.
 4. **Older accounts have unconfirmed emails**, and so do new ones while email is off. See "Email codes".
-5. **Email is off until you configure a provider.** Until then there is no password reset, and sign-up works as before.
+5. **Email is off** until the owner approves it (Resend, see DEPLOYMENT_AND_ROLLBACK.md). Until then there is no password reset, new emails aren't verified, and sign-up says when an email is already registered.
    A stranger can also use up the hourly emails for someone's address. The owner then waits up to an hour (a day at worst). Codes already sent keep working.
 6. **Google sign-in depends on Emergent's service** (`demobackend.emergentagent.com`).
 7. **The demo password is public** on purpose. The demo account can't be deleted or have its password changed by visitors.

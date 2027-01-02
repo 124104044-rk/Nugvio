@@ -49,7 +49,7 @@ Nothing in this branch is live. Going live is your decision.
 - Existing logins keep working.
 - **Health scores can change.** The emergency part now counts only the emergency fund, and active SIPs count as investing.
 - The forecast starts from Net Worth. Without a bank balance it asks for one instead of assuming ₹30,000.
-- **People with a password who use Google are asked for the password once.** Those who forgot it need an emailed code, so switch email on soon after going live.
+- **People with a password who use Google are asked for the password once.** Those who forgot it can't connect Google or reset the password until email is switched on. They can still use a password they remember, and nothing is lost.
 - Someone signed in to two accounts in one browser may have to log in again.
 - New passwords need 8 characters. Existing shorter ones still work.
 
@@ -59,27 +59,70 @@ Only additions: new fields (`session_version`, `google_linked_at`, `email_verifi
 a small `deleted_accounts` collection, `email_codes` and `email_limits` (both empty themselves), and a few indexes on `expenses` and `users`.
 Nothing is renamed or removed. Old records work without the new fields.
 
-## Switching email on (your decision, off by default)
+## Email with Resend (chosen, switched off)
 
-| | Resend | Brevo |
+**Status:** Resend is the chosen provider. The code is ready and tested against a fake Resend. There is no domain, no Resend account and no key yet.
+**Keep `EMAIL_PROVIDER` unset in every deployed environment until the owner approves switching it on.**
+
+While it is off: email/password and Google sign-in work normally, no code can be requested, and no provider is contacted.
+To check: Render's log says `Transactional email: off` at startup, and `https://<backend>/api/auth/options` answers `{"email":false}`.
+
+### Settings (Render, backend only)
+
+| Name | Value | Notes |
 |---|---|---|
-| Free | [3,000 a month, 100 a day](https://resend.com/pricing) | [300 a day](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan) |
-| First paid plan | [$20 a month for 50,000](https://resend.com/pricing) | [about $8 to $9 a month for 5,000](https://www.brevo.com/pricing/); its own pages disagree |
-| Without your own domain | [Only to yourself](https://resend.com/docs/knowledge-base/403-error-resend-dev-domain) | [Works, but from a replaced address that may look like spam](https://help.brevo.com/hc/en-us/articles/14925263522578-Comply-with-Gmail-Yahoo-and-Microsoft-s-requirements-for-email-senders) |
-| Retrying safely | [A key prevents duplicates](https://resend.com/docs/dashboard/emails/idempotency-keys) | We don't send one: a retry may rarely arrive twice |
+| `EMAIL_PROVIDER` | `resend` | **The switch.** Unset or `off`: no email |
+| `EMAIL_API_KEY` | the Resend key | Secret. Never in Git, in chat or in a `REACT_APP_` setting |
+| `EMAIL_FROM` | `no-reply@yourdomain.in` | Only the address, on the verified domain |
+| `EMAIL_DAILY_LIMIT` | leave unset | 90 a day by default, inside the free plan's [100 a day and 3,000 a month](https://resend.com/pricing) |
 
-**Suggestion: Resend**, because retries can't send twice. Choose Brevo if you expect more than about 90 emails a day. Either way you need a domain you own.
-Resend [keeps sent emails for 30 days in the US](https://resend.com/security/gdpr); the codes in them are dead after 10 minutes.
-Render's free plan [blocks ordinary email ports](https://render.com/changelog/free-web-services-will-no-longer-allow-outbound-traffic-to-smtp-ports), so NugVio uses the providers' web APIs.
-Figures were read through web searches in January 2027: check them before signing up.
+If `EMAIL_PROVIDER` is set and another one is missing, the backend refuses to start and says why.
 
-1. Put the new backend **and** the new website live first. The old website can't finish a sign-up that needs a code.
-2. Create the provider account on the free plan, without a card. Add your domain and the DNS records it shows you.
-3. Create an API key that can only send.
-4. In Render, on **staging** first: set `EMAIL_PROVIDER`, `EMAIL_API_KEY` and `EMAIL_FROM`. A missing one stops the start and says so.
-5. Work through the two email checks in the staging list. Then do the same in production.
+### DNS records (later, at the company where you buy the domain)
 
-**To switch it off:** remove `EMAIL_PROVIDER`. Sign-up works without codes again and nobody loses access.
+Resend shows the exact values after you add the domain. **Copy those, not this table**; it only shows what to expect.
+
+| Type | Name | Purpose |
+|---|---|---|
+| TXT | `resend._domainkey` | DKIM: signs emails so they can't be altered |
+| TXT | `send` | SPF: lets Resend send for you |
+| MX | `send` | Receives bounce reports. It doesn't affect a normal mailbox on your domain |
+| TXT | `_dmarc` | DMARC, added after the others verify. Start with `v=DMARC1; p=none;`. Once emails arrive reliably, `p=quarantine` |
+
+[Newer domains may get CNAME records instead](https://resend.com/docs/knowledge-base/what-if-my-domain-is-not-verifying) of the SPF and MX pair. Changes can take up to 72 hours.
+Common mistake: some companies add your domain to the name themselves, so type `send`, not `send.yourdomain.in`.
+These records don't change where your website points.
+
+### Switching it on (needs the owner's approval)
+
+1. Put the new backend **and** the new website live first, with email off. The old website can't finish a sign-up that needs a code.
+2. Buy the domain. Create a free Resend account, without a card. Add the domain and its DNS records, and wait for "Verified".
+3. Leave open and click tracking off for the domain: these emails need neither.
+4. Create an API key with *Sending access* only, [limited to this domain](https://resend.com/docs/dashboard/api-keys/permissions). Use one key for staging and another for production.
+5. **Staging:** add the three settings. The log must say `Transactional email: Resend`.
+6. Do the two email checks in the staging checklist with your own Gmail and Outlook addresses. Look in spam too. Resend refuses made-up addresses such as `@example.com`; use [its test addresses](https://resend.com/docs/dashboard/emails/send-test-emails), for example `delivered@resend.dev`.
+7. Check that Render's log has no `Email not sent`.
+8. **Production:** the same settings with the production key, at a quiet hour. Sign up once yourself.
+
+Staging and production share the account's daily limit. Resend [keeps sent emails for 30 days in the US](https://resend.com/security/gdpr). The codes in them are dead after 10 minutes, but your privacy policy should name Resend.
+
+### Switching it off again
+
+1. In Render, remove `EMAIL_PROVIDER`. The backend restarts and the log says `Transactional email: off`.
+2. Nobody loses access: confirmed accounts, changed passwords and connected Google accounts all keep working. Sign-up works without codes again.
+3. Codes already sent stop working, and nobody can reset a password until it is back on.
+4. If the key may have leaked, delete it in Resend as well.
+
+Do this if the log repeats `Email not sent`, because new people then can't finish signing up.
+| Log text | Meaning |
+|---|---|
+| `provider answered 401` or `403` | Wrong key, or `EMAIL_FROM` isn't on the verified domain |
+| `provider answered 422` | Resend didn't accept the address |
+| `the daily limit is reached` | Works again at midnight UTC |
+
+**Why Resend and not Brevo:** a [retry key](https://resend.com/docs/dashboard/emails/idempotency-keys) means a retry can't send an email twice. Brevo also works (`EMAIL_PROVIDER=brevo`) and allows [300 a day free](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan).
+Both are used through their web address, because Render's free plan [blocks ordinary email ports](https://render.com/changelog/free-web-services-will-no-longer-allow-outbound-traffic-to-smtp-ports).
+Prices, limits and DNS details were read through web searches in January 2027. Check them when you sign up.
 
 ## Undoing it
 
