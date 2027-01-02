@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, apiErrorMessage } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { moneyText } from "@/lib/currency";
+import { attempt } from "@/lib/useLoad";
+import CoachConsent from "@/components/CoachConsent";
 import { Send, Bot, User, Sparkles } from "lucide-react";
 
 const SESSION_KEY = "nugvio_coach_session";
@@ -33,6 +36,11 @@ export const newRequestId = () =>
 
 export default function Coach() {
   const nav = useNavigate();
+  const { user, setUser } = useAuth();
+  const stopSharing = async () => {
+    const me = await attempt(() => api.patch("/me", { coach_ok: false }), "Couldn't save that. Please try again.");
+    if (me) setUser(me);
+  };
   const [msgs, setMsgs] = useState([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -128,18 +136,20 @@ export default function Coach() {
           <p className="text-[var(--ink-soft)] mt-1">A smart friend, on tap. No jargon. No hype.</p>
           <p className="text-xs text-[var(--ink-soft)] mt-1" data-testid="coach-privacy-note">
             To answer, your question, recent chat and a summary of your finances are sent to Google Gemini (never your email or password). Please don't type card numbers, PINs or OTPs.
+            {user?.coach_ok_at && <> <button type="button" onClick={stopSharing} className="underline font-semibold" data-testid="coach-stop">Stop sharing with Google</button></>}
           </p>
         </div>
         <div className="chip tint-blue" data-testid="coach-context-chip">
-          <Sparkles size={13} color="#2563EB" /> <span className="font-semibold text-[var(--blue)]">Sees your live numbers</span>
+          <Sparkles size={13} color="#2563EB" /> <span className="font-semibold text-[var(--text-link)]">Sees your live numbers</span>
         </div>
       </div>
 
+      {user && !user.coach_ok_at ? <CoachConsent /> : <>
       <div ref={scrollRef} aria-live="polite" className="card flex-1 overflow-y-auto p-4 md:p-6 space-y-4" data-testid="coach-messages">
         {msgs.length === 0 && (
           <div className="text-center text-[var(--ink-soft)] py-10">
             <Bot size={40} className="mx-auto mb-3" color="#2563EB"/>
-            <div className="font-hand text-2xl" style={{color:'var(--coral)'}}>ask me anything about money</div>
+            <div className="font-hand text-2xl" style={{color:'var(--text-bad)'}}>ask me anything about money</div>
             <div className="text-xs text-[var(--ink-soft)] mt-1">I can see your budgets, debts, goals and investments — so I'll answer with your real numbers.</div>
             <div className="mt-6 flex flex-wrap gap-2 justify-center">
               {suggestions.map((s,i) => (
@@ -180,6 +190,7 @@ export default function Coach() {
         <input data-testid="coach-input" aria-label="Your message to the AI Coach" maxLength={COACH_MAX_CHARS} className="input flex-1" placeholder="Ask about money…" value={input} onChange={e=>setInput(e.target.value)} />
         <button data-testid="coach-send" disabled={busy} className="pill-btn btn-primary flex items-center gap-2"><Send size={16}/> Send</button>
       </form>
+      </>}
     </div>
   );
 }

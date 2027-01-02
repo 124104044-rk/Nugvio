@@ -56,7 +56,7 @@ export default function Rewards() {
               </div>
               <div className="text-lg font-semibold mt-3">{r.title}</div>
               <div className="text-sm text-[var(--ink-soft)]">{r.about}</div>
-              <div className="text-sm mt-1" style={{color:'var(--coral)'}}><b>{r.points}</b> NugPoints</div>
+              <div className="text-sm mt-1" style={{color:'var(--text-bad)'}}><b>{r.points}</b> NugPoints</div>
               <button data-testid={`redeem-${r.id}`} onClick={()=>redeem(r)} disabled={r.owned || !canAfford || busy} className={`pill-btn ${canAfford && !r.owned?'btn-primary':'btn-ghost'} mt-4 w-full`}>
                 {r.owned ? "Unlocked" : canAfford ? "Unlock" : `Need ${r.points - (user?.nug_points ?? 0)} more`}
               </button>
@@ -74,7 +74,7 @@ export default function Rewards() {
               <div className="text-sm font-semibold">{moneyText(h.note)}</div>
               <div className="text-xs text-[var(--ink-soft)]">{new Date(h.at).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}</div>
             </div>
-            <div className={`font-bold ${h.points >= 0 ? 'text-[var(--green)]' : 'text-[var(--coral)]'}`}>{h.points >= 0 ? '+' : ''}{h.points}</div>
+            <div className={`font-bold ${h.points >= 0 ? 'text-[var(--text-good)]' : 'text-[var(--text-bad)]'}`}>{h.points >= 0 ? '+' : ''}{h.points}</div>
           </div>
         ))}
       </div>

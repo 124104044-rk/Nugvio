@@ -392,6 +392,7 @@ class MeUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=60)
     currency: Optional[Literal["INR", "USD", "EUR", "GBP"]] = None
     notif_prefs: Optional[dict] = None
+    coach_ok: Optional[bool] = None             # agrees that the Coach may use Google Gemini (and is 18+), or takes it back
     emergency_months: Optional[int] = Field(default=None, ge=3, le=12)      # the user's emergency-fund target
     goal_savings_in_accounts: Optional[bool] = None    # True: goal money sits in accounts listed in Net Worth
 
@@ -960,8 +961,13 @@ async def update_me(body: MeUpdate, user: dict = Depends(get_current_user)):
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     if "name" in updates:
         updates["name"] = updates["name"].strip()
-    if updates:
-        await db.users.update_one({"id": user["id"]}, {"$set": updates})
+    coach_ok = updates.pop("coach_ok", None)
+    change = {}
+    if coach_ok: updates["coach_ok_at"] = now_iso()
+    if updates: change["$set"] = updates
+    if coach_ok is False: change["$unset"] = {"coach_ok_at": ""}
+    if change:
+        await db.users.update_one({"id": user["id"]}, change)
     return await db.users.find_one({"id": user["id"]}, USER_FIELDS)
 
 # ------------------ ACCOUNT: password, sessions, export, deletion ------------------
@@ -2918,12 +2924,22 @@ async def _coach_save_reply(body: CoachMsgIn, user: dict, rid: str, reply: str, 
     return out
 
 
+COACH_CONSENT_TEXT = ("Before I can answer, please open the AI Coach page again and choose whether I may use Google Gemini. "
+                      "Nothing was sent to Google.")
+
+def _coach_allowed(user: dict) -> bool:
+    """Google's terms require users of Gemini apps to be 18 or older, and people should choose to share their
+    finances with another company. So nothing is sent before the user agreed on the Coach page."""
+    return bool(user.get("coach_ok_at"))
+
 @api.post("/coach/chat")
 async def coach_chat(body: CoachMsgIn, user: dict = Depends(get_current_user)):
     # One deadline for the whole request (allowance check, saving the question, history,
     # financial snapshot, Gemini with retries, saving the reply), enforced by asyncio.wait_for
     # and kept under the frontend's 120 s Coach timeout. Worst case: COACH_REQUEST_TIMEOUT plus
     # COACH_SAVE_RESERVE to record the timeout reply.
+    if not _coach_allowed(user):
+        return {"reply": COACH_CONSENT_TEXT, "actions": [], "error": "consent"}
     deadline = time.monotonic() + COACH_REQUEST_TIMEOUT
     rid = body.request_id or new_id()   # no client id: a fresh one, so nothing is de-duplicated
     active = (user["id"], rid)

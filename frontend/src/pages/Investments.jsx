@@ -103,7 +103,7 @@ export default function Investments() {
           <div className="text-xs text-[var(--ink-soft)] flex items-center gap-1">
             {gainPos ? <TrendingUp size={14} /> : <TrendingDown size={14} />} Total gain
           </div>
-          <div className="text-3xl font-bold" style={{ color: gainPos ? "var(--green, #16A34A)" : "var(--coral, #F43F5E)" }}>
+          <div className="text-3xl font-bold" style={{ color: gainPos ? "var(--text-good)" : "var(--text-bad)" }}>
             {gainPos ? "+" : ""}{inr(summary?.gain ?? 0)} <span className="text-base font-semibold">({summary?.gain_pct ?? 0}%)</span>
           </div>
         </div>
@@ -123,7 +123,7 @@ export default function Investments() {
             </div>
             <div className="text-right">
               <div className="text-xs text-[var(--ink-soft)]">Would become</div>
-              <div className="text-2xl font-bold" style={{ color: "#16A34A" }}>{inr(proj?.final_value ?? 0)}</div>
+              <div className="text-2xl font-bold" style={{ color: "var(--text-good)" }}>{inr(proj?.final_value ?? 0)}</div>
             </div>
           </div>
           <div className="h-56">
@@ -166,8 +166,8 @@ export default function Investments() {
           </div>
           {summary?.best && (
             <div className="mt-4 pt-4 border-t border-[var(--border)] text-sm space-y-1">
-              <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Best</span><span className="font-semibold" style={{ color: summary.best.pct >= 0 ? "#16A34A" : "#F43F5E" }}>{summary.best.name} {pct(summary.best.pct)}</span></div>
-              {summary.worst && <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Worst</span><span className="font-semibold" style={{ color: summary.worst.pct >= 0 ? "#16A34A" : "#F43F5E" }}>{summary.worst.name} {pct(summary.worst.pct)}</span></div>}
+              <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Best</span><span className="font-semibold" style={{ color: summary.best.pct >= 0 ? "var(--text-good)" : "var(--text-bad)" }}>{summary.best.name} {pct(summary.best.pct)}</span></div>
+              {summary.worst && <div className="flex justify-between"><span className="text-[var(--ink-soft)]">Worst</span><span className="font-semibold" style={{ color: summary.worst.pct >= 0 ? "var(--text-good)" : "var(--text-bad)" }}>{summary.worst.name} {pct(summary.worst.pct)}</span></div>}
             </div>
           )}
         </div>
@@ -208,7 +208,7 @@ export default function Investments() {
                 <div className="col-span-1"><span className="chip"><span className="tag-dot" style={{ background: KIND_COLOR[h.kind] || "#64748B" }} />{h.kind}</span></div>
                 <div className="col-span-2 text-right font-semibold">{inr(h.invested)}</div>
                 <div className="col-span-2 text-right font-semibold">{inr(h.current)}</div>
-                <div className="col-span-2 text-right font-bold" style={{ color: h.gain >= 0 ? "#16A34A" : "#F43F5E" }}>
+                <div className="col-span-2 text-right font-bold" style={{ color: h.gain >= 0 ? "var(--text-good)" : "var(--text-bad)" }}>
                   {h.gain >= 0 ? "+" : ""}{inr(h.gain)} <span className="text-xs font-semibold">({h.gain_pct}%)</span>
                 </div>
                 <div className="col-span-2 flex justify-end gap-1">
@@ -275,7 +275,7 @@ export default function Investments() {
         </ul>
         <div className="flex flex-wrap gap-4 mt-3 text-sm font-semibold">
           {[["SEBI investor education", "https://investor.sebi.gov.in/"], ["AMFI: mutual fund basics", "https://www.amfiindia.com/"]].map(([label, href]) => (
-            <a key={href} href={href} target="_blank" rel="noopener noreferrer" className="text-[var(--blue)] underline">{label} (opens a new tab)</a>
+            <a key={href} href={href} target="_blank" rel="noopener noreferrer" className="text-[var(--text-link)] underline">{label} (opens a new tab)</a>
           ))}
         </div>
       </div>

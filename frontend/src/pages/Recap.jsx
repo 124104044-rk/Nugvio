@@ -48,7 +48,7 @@ export default function Recap() {
     <div className="space-y-6 max-w-2xl">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <div className="font-hand text-2xl" style={{ color: "var(--coral)" }}>the last 7 days —</div>
+          <div className="font-hand text-2xl" style={{ color: "var(--text-bad)" }}>the last 7 days —</div>
           <h1 className="text-4xl font-bold">Your Week in Money</h1>
           {d && <p className="text-[var(--ink-soft)] mt-1">{showDate(d.period.from)} to {showDate(d.period.to)}</p>}
         </div>
@@ -74,7 +74,7 @@ export default function Recap() {
           {d.goal_progress_pct != null && <Row icon={Target} color="#2563EB" label="Goal progress this week" value={`+${d.goal_progress_pct}%`} tid="recap-goals" />}
           <Row icon={Flame} color="#F97316" label="Financial streak" value={`${d.streak_days} days`} tid="recap-streak" />
           <Row icon={HeartPulse} color="#F43F5E" label="Financial Health"
-            sub={d.health_score == null ? "Needs a few more records" : d.health_reason} value={<span>{d.health_score ?? "–"}{d.health_delta != null && <span className="text-sm font-bold ml-1" style={{ color: d.health_delta >= 0 ? "#16A34A" : "#F43F5E" }}>({d.health_delta >= 0 ? "+" : ""}{d.health_delta})</span>}</span>} tid="recap-health" />
+            sub={d.health_score == null ? "Needs a few more records" : d.health_reason} value={<span>{d.health_score ?? "–"}{d.health_delta != null && <span className="text-sm font-bold ml-1" style={{ color: d.health_delta >= 0 ? "var(--text-good)" : "var(--text-bad)" }}>({d.health_delta >= 0 ? "+" : ""}{d.health_delta})</span>}</span>} tid="recap-health" />
         </div>
       )}
 

@@ -114,7 +114,7 @@ export default function Goals() {
           <h1 className="text-4xl font-bold">Goals</h1>
           <p className="text-[var(--ink-soft)] mt-1">Pick a goal and a date. NugVio works out what it takes each month.</p>
         </div>
-        <div className="font-hand text-2xl" style={{color:'var(--coral)'}}>save = earn points ★</div>
+        <div className="font-hand text-2xl" style={{color:'var(--text-bad)'}}>save = earn points ★</div>
       </div>
 
       <form onSubmit={add} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="goal-form">
@@ -201,12 +201,12 @@ export default function Goals() {
                 <div className="text-xs mt-2" data-testid={`goal-committed-${g.id}`}>
                   Committed: <b>{inr(g.committed_monthly)}/mo</b> · Needed: <b>{inr(g.required_monthly)}/mo</b>
                   {g.committed_monthly > 0 && (
-                    <span className="font-semibold" style={{color: shortfall ? "#F97316" : "#16A34A"}}>
+                    <span className="font-semibold" style={{color: shortfall ? "var(--text-warn)" : "var(--text-good)"}}>
                       {" "}· {shortfall ? `add ${inr(g.required_monthly - g.committed_monthly)}/mo more` : "fully funded"}
                     </span>
                   )}
                   {g.projected_delay_months != null && g.projected_delay_months > 0.5 && (
-                    <span className="font-semibold" style={{color:"#F43F5E"}}> · projected {Math.round(g.projected_delay_months)} mo late</span>
+                    <span className="font-semibold" style={{color:"var(--text-bad)"}}> · projected {Math.round(g.projected_delay_months)} mo late</span>
                   )}
                 </div>
               </div>

@@ -5,10 +5,10 @@ import { Link } from "react-router-dom";
 import { AlertTriangle, TrendingUp, Info, PartyPopper, ArrowRight, Sparkles } from "lucide-react";
 
 const SEV = {
-  high: { cls: "nudge-red", icon: AlertTriangle, color: "#F43F5E", label: "Act now" },
-  medium: { cls: "nudge-orange", icon: TrendingUp, color: "#F97316", label: "Worth fixing" },
-  low: { cls: "nudge-blue", icon: Info, color: "#2563EB", label: "Good to do" },
-  win: { cls: "nudge-green", icon: PartyPopper, color: "#16A34A", label: "Win" },
+  high: { cls: "nudge-red", icon: AlertTriangle, color: "var(--text-bad)", label: "Act now" },
+  medium: { cls: "nudge-orange", icon: TrendingUp, color: "var(--text-warn)", label: "Worth fixing" },
+  low: { cls: "nudge-blue", icon: Info, color: "var(--text-link)", label: "Good to do" },
+  win: { cls: "nudge-green", icon: PartyPopper, color: "var(--text-good)", label: "Win" },
 };
 
 export default function ActionCenter() {
@@ -20,7 +20,7 @@ export default function ActionCenter() {
   return (
     <div className="space-y-6">
       <div>
-        <div className="font-hand text-2xl" style={{ color: "var(--coral)" }}>your money, decoded —</div>
+        <div className="font-hand text-2xl" style={{ color: "var(--text-bad)" }}>your money, decoded —</div>
         <h1 className="text-4xl font-bold">What should I do today?</h1>
         <p className="text-[var(--ink-soft)] mt-1">The most urgent first. Each one comes with a next step.</p>
       </div>
@@ -100,7 +100,7 @@ export default function ActionCenter() {
                     <div>
                       <div className="text-sm font-semibold">{moneyText(a.title)}</div>
                       <div className="text-xs text-[var(--ink-soft)] mt-0.5">{moneyText(a.message)}</div>
-                      <div className="text-xs font-semibold mt-1" style={{ color: "#16A34A" }}>up to +{a.potential_gain} pts ({a.component})</div>
+                      <div className="text-xs font-semibold mt-1" style={{ color: "var(--text-good)" }}>up to +{a.potential_gain} pts ({a.component})</div>
                     </div>
                     <Link to={a.route} className="pill-btn btn-ghost text-xs whitespace-nowrap">{a.label}</Link>
                   </div>

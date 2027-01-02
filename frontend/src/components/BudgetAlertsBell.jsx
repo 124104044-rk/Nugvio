@@ -5,9 +5,9 @@ import { Bell, ShieldAlert, AlertTriangle, PartyPopper } from "lucide-react";
 import { Link } from "react-router-dom";
 
 const LEVEL = {
-  risk: { icon: ShieldAlert, cls: "nudge-red", color: "#F43F5E", label: "Risk" },
-  spending: { icon: AlertTriangle, cls: "nudge-orange", color: "#F97316", label: "Spending" },
-  goal: { icon: PartyPopper, cls: "nudge-green", color: "#16A34A", label: "Win" },
+  risk: { icon: ShieldAlert, cls: "nudge-red", color: "var(--text-bad)", label: "Risk" },
+  spending: { icon: AlertTriangle, cls: "nudge-orange", color: "var(--text-warn)", label: "Spending" },
+  goal: { icon: PartyPopper, cls: "nudge-green", color: "var(--text-good)", label: "Win" },
 };
 
 export default function BudgetAlertsBell() {
@@ -45,7 +45,7 @@ export default function BudgetAlertsBell() {
         <div className="absolute right-0 mt-2 w-96 max-w-[calc(100vw-2rem)] card p-4 z-40 bg-white shadow-xl" data-testid="alerts-panel" style={{boxShadow: '0 20px 40px -12px rgba(15,23,42,0.25)'}}>
           <div className="flex items-center justify-between mb-3">
             <div className="font-semibold">Smart Alerts</div>
-            <Link to="/app/actions" className="text-xs font-semibold text-[var(--blue)]" onClick={()=>setOpen(false)}>Action Center →</Link>
+            <Link to="/app/actions" className="text-xs font-semibold text-[var(--text-link)]" onClick={()=>setOpen(false)}>Action Center →</Link>
           </div>
           {data.alerts.length === 0 && (
             <div className="text-sm text-[var(--ink-soft)] py-4 text-center">All quiet. No risks, no breaches.</div>

@@ -63,20 +63,20 @@ export default function PaydayCard({ data, details = false }) {
               {(details ? p.actions : p.actions.slice(0, 2)).map((a) => (
                 <li key={a.text} className="flex flex-wrap items-center justify-between gap-2 text-sm">
                   <span className="flex-1 min-w-[180px]">{moneyText(a.text)}</span>
-                  <Link to={a.route} className="font-semibold text-[var(--blue)] whitespace-nowrap">{a.label} →</Link>
+                  <Link to={a.route} className="font-semibold text-[var(--text-link)] whitespace-nowrap">{a.label} →</Link>
                 </li>
               ))}
             </ul>
           )}
           {data.balance_age_days > STALE_DAYS && (
-            <p className="text-sm mt-3" data-testid="payday-stale">Your balance was last updated {data.balance_age_days} days ago. <Link to="/app/networth" className="font-semibold text-[var(--blue)]">Update it</Link> for a true answer.</p>
+            <p className="text-sm mt-3" data-testid="payday-stale">Your balance was last updated {data.balance_age_days} days ago. <Link to="/app/networth" className="font-semibold text-[var(--text-link)]">Update it</Link> for a true answer.</p>
           )}
-          {p.income_late && <p className="text-sm mt-2" data-testid="payday-late">{p.income_name} was due and isn't marked as received, so it isn't counted. <Link to="/app/recurring" className="font-semibold text-[var(--blue)]">Mark it in Recurring</Link> once it arrives, and update your balance.</p>}
+          {p.income_late && <p className="text-sm mt-2" data-testid="payday-late">{p.income_name} was due and isn't marked as received, so it isn't counted. <Link to="/app/recurring" className="font-semibold text-[var(--text-link)]">Mark it in Recurring</Link> once it arrives, and update your balance.</p>}
         </>
       )}
       <div className="flex flex-wrap items-center justify-between gap-2 mt-3">
         <p className="text-xs text-[var(--ink-soft)]">An estimate from what you've recorded. Nothing is assumed to be paid in before payday.</p>
-        {!details && !p.needs.length && <Link to="/app/cashflow" className="text-sm font-semibold text-[var(--blue)] inline-flex items-center gap-1" data-testid="payday-more">How this is worked out <ArrowRight size={14} /></Link>}
+        {!details && !p.needs.length && <Link to="/app/cashflow" className="text-sm font-semibold text-[var(--text-link)] inline-flex items-center gap-1" data-testid="payday-more">How this is worked out <ArrowRight size={14} /></Link>}
       </div>
     </section>
   );

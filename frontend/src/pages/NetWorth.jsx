@@ -62,15 +62,15 @@ export default function NetWorth() {
 
       {d && <div className="card p-5 md:p-8" data-testid="networth-hero">
         <div className="text-xs uppercase tracking-wider text-[var(--ink-soft)] font-semibold">Your net worth</div>
-        <div className="text-4xl md:text-6xl font-extrabold mt-1 break-words" style={{ color: net >= 0 ? "#16A34A" : "#F43F5E" }} data-testid="networth-value">{d.has_data === false ? "–" : inr(net)}</div>
+        <div className="text-4xl md:text-6xl font-extrabold mt-1 break-words" style={{ color: net >= 0 ? "var(--text-good)" : "var(--text-bad)" }} data-testid="networth-value">{d.has_data === false ? "–" : inr(net)}</div>
         {d.has_data === false && <p className="text-sm text-[var(--ink-soft)] mt-1" data-testid="networth-empty">Nothing added yet. Start with your bank balance below.</p>}
         <div className="mt-5 h-4 rounded-full overflow-hidden flex">
           <div className="h-full" style={{ width: `${assetPct}%`, background: "#16A34A" }} />
           <div className="h-full" style={{ width: `${100 - assetPct}%`, background: "#F43F5E" }} />
         </div>
         <div className="flex justify-between text-sm mt-2">
-          <span>Assets <b style={{ color: "#16A34A" }}>{inr(assetsTotal)}</b></span>
-          <span>Liabilities <b style={{ color: "#F43F5E" }}>{inr(liabTotal)}</b></span>
+          <span>Assets <b style={{ color: "var(--text-good)" }}>{inr(assetsTotal)}</b></span>
+          <span>Liabilities <b style={{ color: "var(--text-bad)" }}>{inr(liabTotal)}</b></span>
         </div>
       </div>}
 
@@ -111,7 +111,7 @@ export default function NetWorth() {
                     </label>
                   )}
                 </div>
-                <div className={`font-bold ${a.counted === false ? "line-through opacity-60" : ""}`} style={{ color: "#16A34A" }}>{inr(a.value)}</div>
+                <div className={`font-bold ${a.counted === false ? "line-through opacity-60" : ""}`} style={{ color: "var(--text-good)" }}>{inr(a.value)}</div>
               </div>
             ))}
             {d && (d.assets?.manual ?? []).length === 0 && (d?.assets?.auto ?? []).length === 0 && (
@@ -130,7 +130,7 @@ export default function NetWorth() {
                   <div className="font-semibold">{l.name}</div>
                   {l.apr != null && <div className="text-xs text-[var(--ink-soft)]">{l.apr}% APR</div>}
                 </div>
-                <div className="font-bold" style={{ color: "#F43F5E" }}>−{inr(l.value)}</div>
+                <div className="font-bold" style={{ color: "var(--text-bad)" }}>−{inr(l.value)}</div>
               </div>
             ))}
             {d && (d.liabilities?.items ?? []).length === 0 && <div className="p-6 text-[var(--ink-soft)]">No debts recorded. If you have any, add them on the Debts page.</div>}

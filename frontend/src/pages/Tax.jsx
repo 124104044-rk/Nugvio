@@ -62,7 +62,7 @@ export default function Tax() {
           {result && (
             <>
               <div className="text-xs text-[var(--ink-soft)]">Lower tax with these numbers</div>
-              <div className="text-3xl font-bold uppercase" style={{color: result.recommended==='new' ? 'var(--blue)':'var(--orange)'}}>
+              <div className="text-3xl font-bold uppercase" style={{color: result.recommended==='new' ? 'var(--text-link)':'var(--text-warn)'}}>
                 {result.recommended} regime
               </div>
               <div className="text-sm mt-1">{result.savings > 0 ? <>About <b>{inr(result.savings)}</b> less than the other regime.</> : "Both regimes come to the same tax."}</div>

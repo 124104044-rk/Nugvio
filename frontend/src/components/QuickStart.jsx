@@ -82,7 +82,7 @@ export default function QuickStart({ onDone, onSkip }) {
             </div>
           ))}
         </div>
-        {bills.length < 10 && <button type="button" onClick={() => setBills([...bills, blank()])} className="text-sm font-semibold text-[var(--blue)] mt-2 inline-flex items-center gap-1" data-testid="qs-add-bill"><Plus size={14} /> Another bill</button>}
+        {bills.length < 10 && <button type="button" onClick={() => setBills([...bills, blank()])} className="text-sm font-semibold text-[var(--text-link)] mt-2 inline-flex items-center gap-1" data-testid="qs-add-bill"><Plus size={14} /> Another bill</button>}
       </fieldset>
       <button disabled={busy} className="pill-btn btn-primary" data-testid="qs-submit">{busy ? "Working it out…" : "Show me"}</button>
     </form>

@@ -34,7 +34,7 @@ export default function EmailCode({ ticket, value, onChange }) {
       <input id="email-code" data-testid="email-code" className="input mt-1" inputMode="numeric" autoComplete="one-time-code" required autoFocus maxLength={12}
         placeholder="1234 5678" value={value} onChange={(e) => onChange(e.target.value)} />
       <p className="text-xs text-[var(--ink-soft)] mt-1">It works for 10 minutes. Nothing there? Check your spam folder.</p>
-      <button type="button" data-testid="code-resend" disabled={wait > 0} onClick={again} className="text-xs font-semibold text-[var(--blue)] mt-2 disabled:opacity-60">
+      <button type="button" data-testid="code-resend" disabled={wait > 0} onClick={again} className="text-xs font-semibold text-[var(--text-link)] mt-2 disabled:opacity-60">
         {wait > 0 ? `Send a new code in ${wait}s` : "Send a new code"}
       </button>
     </div>

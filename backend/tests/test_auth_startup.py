@@ -44,6 +44,8 @@ def _load_server(cors_origins):
     async def no_startup(_app):           # skip demo seeding against a real DB
         yield
     server.app.router.lifespan_context = no_startup
+    # Test users have agreed to the Coach using Gemini. The rule itself is tested in test_coach_consent.py.
+    server.coach_rule, server._coach_allowed = server._coach_allowed, lambda user: True
     return server
 
 

@@ -200,6 +200,16 @@ const pages = [
     await p.getByTestId("month-check").waitFor();
     ok("month covered", /covers the next 30 days/.test(await p.innerText("main")));
     await p.screenshot({ path: SHOTS + "/cashflow-new.png", fullPage: true });
+    await p.goto("http://127.0.0.1:4173/app/coach");
+    await p.getByTestId("coach-consent").waitFor();
+    await p.screenshot({ path: SHOTS + "/consent.png", fullPage: true });
+    await p.getByTestId("consent-adult").check();
+    await p.getByTestId("consent-share").check();
+    await p.getByTestId("consent-agree").click();
+    await p.getByTestId("coach-form").waitFor();
+    await p.getByTestId("coach-stop").click();
+    await p.getByTestId("coach-consent").waitFor();
+    ok("Coach asks first, and sharing can be stopped", true);
     await p.goto("http://127.0.0.1:4173/app/settings");
     const dl = p.waitForEvent("download");
     await p.getByTestId("export-data").click();

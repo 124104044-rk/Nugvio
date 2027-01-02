@@ -67,7 +67,7 @@ export default function Budgets() {
               <div key={a.id} className="p-3 rounded-xl bg-white border border-[var(--border)]" data-testid={`inline-alert-${a.category}`}>
                 <div className="flex items-center justify-between">
                   <div className="font-semibold text-sm">{a.category}</div>
-                  <div className="text-xs font-bold" style={{color: a.level==='exceeded'?'var(--coral)':'var(--orange)'}}>{Math.round(a.pct)}%</div>
+                  <div className="text-xs font-bold" style={{color: a.level==='exceeded'?'var(--text-bad)':'var(--text-warn)'}}>{Math.round(a.pct)}%</div>
                 </div>
                 <div className="text-xs text-[var(--ink-soft)] mt-1">{moneyText(a.message)}</div>
               </div>
@@ -109,7 +109,7 @@ export default function Budgets() {
               <div className="h-2 mt-3 rounded-full bg-slate-100">
                 <div className="h-2 rounded-full" style={{width:`${pct}%`, background: barColor(pct)}}/>
               </div>
-              <div className="text-xs mt-2" style={{color: barColor(pct)}}>
+              <div className="text-xs mt-2" style={{color: pct >= 100 ? "var(--text-bad)" : pct >= 80 ? "var(--text-warn)" : "var(--text-link)"}}>
                 {pct >= 100 ? "Limit reached" : pct >= 80 ? "Almost at the limit" : "On track"}
               </div>
             </div>

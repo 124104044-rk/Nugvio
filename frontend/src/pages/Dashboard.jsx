@@ -59,7 +59,7 @@ export default function Dashboard() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <div className="font-hand text-2xl" style={{color:'var(--coral)'}}>hey {user?.name?.split(' ')[0] || 'friend'} —</div>
+          <div className="font-hand text-2xl" style={{color:'var(--text-bad)'}}>hey {user?.name?.split(' ')[0] || 'friend'} —</div>
           <h1 className="text-4xl font-bold tracking-tight">Here's your next move.</h1>
         </div>
         <div className="chip" data-testid="dash-nugpoints">
@@ -81,7 +81,7 @@ export default function Dashboard() {
 
       {cashflow?.this_month?.has_data && (
         <div className="grid grid-cols-2 md:grid-cols-3 gap-4" data-testid="dash-month">
-          <div className="card p-4"><div className="text-xs text-[var(--ink-soft)]">Received this month</div><div className="text-2xl font-bold" style={{ color: "#15803D" }}>{inr(cashflow.this_month.received)}</div></div>
+          <div className="card p-4"><div className="text-xs text-[var(--ink-soft)]">Received this month</div><div className="text-2xl font-bold" style={{ color: "var(--text-good)" }}>{inr(cashflow.this_month.received)}</div></div>
           <div className="card p-4"><div className="text-xs text-[var(--ink-soft)]">Spent this month</div><div className="text-2xl font-bold">{inr(cashflow.this_month.spent)}</div></div>
           <div className="card p-4 col-span-2 md:col-span-1"><div className="text-xs text-[var(--ink-soft)]">Difference so far</div><div className="text-2xl font-bold">{inr(cashflow.this_month.received - cashflow.this_month.spent)}</div></div>
         </div>
@@ -135,7 +135,7 @@ export default function Dashboard() {
                   <div key={c.key} className="flex justify-between gap-6"><span>{c.label}</span><b>{c.points}/{c.max}</b></div>
                 ))}
               </div>
-              <Link to="/app/actions" className="text-sm font-semibold text-[var(--blue)] mt-2 inline-block" data-testid="dash-boost-score">Full breakdown →</Link>
+              <Link to="/app/actions" className="text-sm font-semibold text-[var(--text-link)] mt-2 inline-block" data-testid="dash-boost-score">Full breakdown →</Link>
             </div>
           </div>
         </div>
@@ -154,7 +154,7 @@ export default function Dashboard() {
           <div className="text-lg font-semibold">{cashflow?.avg_daily_spend > 0 ? `Avg daily spend ${inr(cashflow.avg_daily_spend)}` : cashflow ? "No everyday spending yet" : emptyText("cashflow", "No spending data yet.")}</div>
           {cashflow && !cashflow.forecast?.length ? (
             <p className="text-sm text-[var(--ink-soft)] mt-2" data-testid="dash-no-balance">
-              <Link to="/app/networth" className="font-semibold text-[var(--blue)]">Add your bank balance</Link> to see where the month is heading.
+              <Link to="/app/networth" className="font-semibold text-[var(--text-link)]">Add your bank balance</Link> to see where the month is heading.
             </p>
           ) : <div className="h-32 mt-2">
             <ResponsiveContainer>
@@ -173,7 +173,7 @@ export default function Dashboard() {
             </ResponsiveContainer>
           </div>}
           {cashflow?.warnings?.[0] && (
-            <div className="text-xs mt-1 flex items-center gap-1" style={{color:'var(--coral)'}}>
+            <div className="text-xs mt-1 flex items-center gap-1" style={{color:'var(--text-bad)'}}>
               <ShieldAlert size={14}/> {moneyText(cashflow.warnings[0].message)}
             </div>
           )}
@@ -200,7 +200,7 @@ export default function Dashboard() {
         <div className="card p-6 col-span-12 md:col-span-5" data-testid="dash-recent-expenses">
           <div className="flex items-center justify-between mb-3">
             <div className="text-lg font-semibold">Recent transactions</div>
-            <Link to="/app/expenses" className="text-sm font-semibold text-[var(--blue)]">View all →</Link>
+            <Link to="/app/expenses" className="text-sm font-semibold text-[var(--text-link)]">View all →</Link>
           </div>
           <div className="divide-y divide-[var(--border)]">
             {expenses.slice(0,6).map(e => (
@@ -209,7 +209,7 @@ export default function Dashboard() {
                   <div className="text-sm font-semibold">{e.description}</div>
                   <div className="text-xs text-[var(--ink-soft)]">{e.category} · {showDate(e.date)}</div>
                 </div>
-                <div className="font-bold" style={{ color: e.type === "income" ? "#15803D" : "inherit" }}>{e.type === "income" ? "+" : ""}{inr(e.amount)}</div>
+                <div className="font-bold" style={{ color: e.type === "income" ? "var(--text-good)" : "inherit" }}>{e.type === "income" ? "+" : ""}{inr(e.amount)}</div>
               </div>
             ))}
             {expenses.length===0 && <div className="text-sm text-[var(--ink-soft)] py-3">{emptyText("expenses", "No expenses yet. Add one from Transactions.")}</div>}
@@ -220,7 +220,7 @@ export default function Dashboard() {
         <div className="card p-6 col-span-12" data-testid="dash-goals">
           <div className="flex items-center justify-between mb-3">
             <div className="text-lg font-semibold">Your goals</div>
-            <Link to="/app/goals" className="text-sm font-semibold text-[var(--blue)]">Manage →</Link>
+            <Link to="/app/goals" className="text-sm font-semibold text-[var(--text-link)]">Manage →</Link>
           </div>
           <div className="grid md:grid-cols-3 gap-4">
             {goals.map(g => {

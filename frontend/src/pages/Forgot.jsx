@@ -54,10 +54,10 @@ export default function Forgot() {
               </div>
             </>
           )}
-          {err && <div className="text-sm text-[var(--coral)] my-2" role="alert" data-testid="forgot-error">{err}</div>}
+          {err && <div className="text-sm text-[var(--text-bad)] my-2" role="alert" data-testid="forgot-error">{err}</div>}
           <button data-testid="forgot-submit" disabled={busy} className="pill-btn btn-primary w-full mt-2">{busy ? "Please wait…" : ticket ? "Set new password" : "Send code"}</button>
           {ticket && <button type="button" data-testid="forgot-restart" onClick={() => { setTicket(""); setCode(""); setErr(""); }} className="pill-btn btn-ghost w-full mt-2">Use a different email</button>}
-          <div className="text-sm text-center mt-5"><Link to="/login" className="font-semibold text-[var(--blue)]">Back to log in</Link></div>
+          <div className="text-sm text-center mt-5"><Link to="/login" className="font-semibold text-[var(--text-link)]">Back to log in</Link></div>
         </form>
       )}
     </div>

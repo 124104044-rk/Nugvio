@@ -31,9 +31,9 @@ export default function Landing() {
           </div>
           <h1 className="text-6xl md:text-7xl font-extrabold leading-[0.95] tracking-tighter">
             Track less.<br/>
-            <span style={{color:'var(--blue)'}}>Grow more.</span>
+            <span style={{color:'var(--text-link)'}}>Grow more.</span>
           </h1>
-          <p className="font-hand text-3xl mt-4" style={{color:'var(--coral)'}}>
+          <p className="font-hand text-3xl mt-4" style={{color:'var(--text-bad)'}}>
             nudge the youth →
           </p>
           <p className="mt-6 text-lg text-[var(--ink-soft)] max-w-xl leading-relaxed">
@@ -122,7 +122,7 @@ export default function Landing() {
       <section id="features" className="max-w-7xl mx-auto px-6 py-20">
         <div className="flex items-end justify-between mb-8">
           <h2 className="text-4xl font-bold max-w-xl">One app. Every money moment.</h2>
-          <p className="font-hand text-2xl" style={{color:'var(--coral)'}}>← replaces 7 apps</p>
+          <p className="font-hand text-2xl" style={{color:'var(--text-bad)'}}>← replaces 7 apps</p>
         </div>
         <div className="grid md:grid-cols-3 gap-5">
           {[
@@ -143,7 +143,7 @@ export default function Landing() {
       </section>
 
       {/* Rewards */}
-      <section id="rewards" className="bg-[var(--ink)] text-white">
+      <section id="rewards" className="bg-[#0F172A] text-white">
         <div className="max-w-7xl mx-auto px-6 py-20 grid md:grid-cols-2 gap-10 items-center">
           <div>
             <div className="chip mb-4" style={{background:'#1E293B', borderColor:'#334155', color:'#FDA4AF'}}>
@@ -164,7 +164,7 @@ export default function Landing() {
             ].map((r)=>(
               <div key={r.t} className="p-5 rounded-2xl bg-[#0F172A] border border-slate-700">
                 <div className="text-lg font-semibold" style={{color:'#fff'}}>{r.t}</div>
-                <div className="text-sm mt-3" style={{color:'var(--coral)'}}>{r.p} NugPoints</div>
+                <div className="text-sm mt-3" style={{color:'#FDA4AF'}}>{r.p} NugPoints</div>
               </div>
             ))}
           </div>

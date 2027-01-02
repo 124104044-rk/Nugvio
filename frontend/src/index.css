@@ -14,6 +14,11 @@
   --orange: #F97316;
   --green: #16A34A;
   --coral: #F43F5E;
+  /* The same colours for words: a little darker here, lighter in dark mode, so small text is readable (4.5:1). */
+  --text-good: #15803D;
+  --text-bad: #BE123C;
+  --text-warn: #C2410C;
+  --text-link: #2563EB;
 }
 
 html, body, #root { height: 100%; }
@@ -63,8 +68,8 @@ h1, h2, h3, h4, h5 {
 .btn-primary { background: var(--blue); color: #fff; }
 .btn-primary:hover { background: #1D4ED8; color: #fff; }
 
-.btn-orange { background: var(--orange); color: #fff; }
-.btn-orange:hover { background: #EA580C; color: #fff; }
+.btn-orange { background: var(--orange); color: #1C1207; } /* dark on orange: white is hard to read */
+.btn-orange:hover { background: #FB923C; color: #1C1207; }
 
 .btn-ghost { background: transparent; color: var(--ink); border: 1px solid var(--border); }
 .btn-ghost:hover { background: var(--ink); color: #fff; }
@@ -131,6 +136,10 @@ h1, h2, h3, h4, h5 {
   --ink: #E6EDF7;
   --ink-soft: #94A3B8;
   --border: #24324A;
+  --text-good: #4ADE80;
+  --text-bad: #FB7185;
+  --text-warn: #FB923C;
+  --text-link: #60A5FA;
 }
 [data-theme="dark"] .input { background: #0B1220; }
 [data-theme="dark"] .input:focus { background: #0B1220; border-color: var(--blue); }

@@ -86,14 +86,14 @@ export default function Emergency() {
         </div>
         <div className="card p-5" data-testid="ef-current">
           <div className="text-xs text-[var(--ink-soft)]">Current fund</div>
-          <div className="text-3xl font-bold" style={{ color: "#16A34A" }}>{inr(d?.current ?? 0)}</div>
+          <div className="text-3xl font-bold" style={{ color: "var(--text-good)" }}>{inr(d?.current ?? 0)}</div>
           {d.has_data && <div className="text-xs text-[var(--ink-soft)] mt-1">{d.coverage_pct}% covered</div>}
         </div>
         <div className={`card p-5 ${healthy ? "nudge-green" : "nudge-orange"}`} data-testid="ef-gap">
           <div className="text-xs text-[var(--ink-soft)] flex items-center gap-1">
             {healthy ? <ShieldCheck size={14} color="#16A34A" /> : <ShieldAlert size={14} color="#F97316" />} Gap
           </div>
-          <div className="text-3xl font-bold" style={{ color: healthy ? "#16A34A" : "#F97316" }}>{d.has_data ? inr(d.gap) : "–"}</div>
+          <div className="text-3xl font-bold" style={{ color: healthy ? "var(--text-good)" : "var(--text-warn)" }}>{d.has_data ? inr(d.gap) : "–"}</div>
         </div>
       </div>}
 

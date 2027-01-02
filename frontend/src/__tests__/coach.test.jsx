@@ -5,11 +5,15 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 
-jest.mock("@/lib/api", () => ({ ...jest.requireActual("@/lib/api"), api: { get: jest.fn(), post: jest.fn() } }));
+jest.mock("@/lib/api", () => ({ ...jest.requireActual("@/lib/api"), api: { get: jest.fn(), post: jest.fn(), patch: jest.fn() } }));
 jest.mock("react-router-dom", () => ({ useNavigate: () => jest.fn() }));
 
 const { api } = require("@/lib/api");
 const { default: Coach, COACH_TIMEOUT_MS, COACH_ERROR_TEXT, COACH_TIMEOUT_TEXT, COACH_EMPTY_TEXT, newRequestId } = require("@/pages/Coach");
+
+let mockUser = { name: "Asha", coach_ok_at: "2027-01-01" };
+const mockSetUser = jest.fn();
+jest.mock("@/lib/auth", () => ({ useAuth: () => ({ user: mockUser, setUser: mockSetUser }) }));
 
 let container, root;
 beforeEach(() => {
@@ -291,4 +295,27 @@ test("an unusable saved session id is replaced", async () => {
   mockGets({ history: () => Promise.resolve({ data: [] }) });
   await render();
   expect(localStorage.getItem("nugvio_coach_session")).toMatch(/^s-[a-z0-9]+$/);
+});
+
+// ---------- agreeing to Google Gemini ----------
+
+test("the Coach asks once before anything is sent, and sharing can be stopped", async () => {
+  mockGets({ history: () => Promise.resolve({ data: [] }) });
+  mockUser = { name: "Asha" };
+  await render();
+  expect($("coach-form")).toBeNull();
+  expect($("consent-agree").disabled).toBe(true);
+  await act(async () => { $("consent-adult").click(); });
+  expect($("consent-agree").disabled).toBe(true);
+  await act(async () => { $("consent-share").click(); });
+  api.patch.mockResolvedValueOnce({ data: { name: "Asha", coach_ok_at: "now" } });
+  await act(async () => { $("consent-agree").click(); });
+  expect(api.patch).toHaveBeenCalledWith("/me", { coach_ok: true });
+  expect(mockSetUser).toHaveBeenCalledWith({ name: "Asha", coach_ok_at: "now" });
+  mockUser = { name: "Asha", coach_ok_at: "now" };
+  await render();
+  expect($("coach-form")).not.toBeNull();
+  api.patch.mockResolvedValueOnce({ data: { name: "Asha" } });
+  await act(async () => { $("coach-stop").click(); });
+  expect(api.patch).toHaveBeenLastCalledWith("/me", { coach_ok: false });
 });

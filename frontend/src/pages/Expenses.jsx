@@ -224,7 +224,7 @@ export default function Expenses() {
                   <span className="chip"><span className="tag-dot" style={{background: categoryColor(r.category)}}/>{r.category}</span>
                 </div>
               </div>
-              <div className="font-bold whitespace-nowrap" style={{ color: isIncome ? "#16A34A" : "inherit" }}>
+              <div className="font-bold whitespace-nowrap" style={{ color: isIncome ? "var(--text-good)" : "inherit" }}>
                 {isIncome ? "+" : ""}{inr(r.amount)}
               </div>
               <div className="flex">
@@ -234,7 +234,7 @@ export default function Expenses() {
             </div>
           );
         })}
-        {more && <button type="button" data-testid="expenses-more" onClick={() => fetchRows(query.current, rows.length)} className="w-full p-4 text-sm font-semibold text-[var(--blue)]">Show older transactions</button>}
+        {more && <button type="button" data-testid="expenses-more" onClick={() => fetchRows(query.current, rows.length)} className="w-full p-4 text-sm font-semibold text-[var(--text-link)]">Show older transactions</button>}
         {loaded && rows.length===0 && <div className="p-6 text-[var(--ink-soft)]">{hasFilters ? "No transactions match your filters." : "No transactions yet."}</div>}
       </div>
     </div>

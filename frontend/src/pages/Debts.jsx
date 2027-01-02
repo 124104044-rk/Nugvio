@@ -122,7 +122,7 @@ export default function Debts() {
                   : <>{inr(impact.paid)} paid on '{impact.debt_name}'</>}
               </div>
               <div className="text-sm text-[var(--ink-soft)]">
-                {impact.interest_saved > 0 || impact.months_saved > 0 ? <>At your minimum payments, this saves about <b style={{color:'#16A34A'}}>{impact.months_saved} month{impact.months_saved===1?'':'s'}</b> and <b style={{color:'#16A34A'}}>{inr(impact.interest_saved)}</b> in future interest.</> : <>Your balance is now {inr(impact.new_balance)}.</>}{impact.earned_points > 0 && <> Earned <b>+{impact.earned_points} NugPoints</b>.</>}
+                {impact.interest_saved > 0 || impact.months_saved > 0 ? <>At your minimum payments, this saves about <b style={{color:'var(--text-good)'}}>{impact.months_saved} month{impact.months_saved===1?'':'s'}</b> and <b style={{color:'var(--text-good)'}}>{inr(impact.interest_saved)}</b> in future interest.</> : <>Your balance is now {inr(impact.new_balance)}.</>}{impact.earned_points > 0 && <> Earned <b>+{impact.earned_points} NugPoints</b>.</>}
               </div>
             </div>
             <button onClick={()=>setImpact(null)} className="text-xs font-semibold text-[var(--ink-soft)] hover:underline" data-testid="pay-impact-dismiss">Dismiss</button>
@@ -193,7 +193,7 @@ export default function Debts() {
             </div>
             <div className="card p-3">
               <div className="text-xs text-[var(--ink-soft)]">Total interest</div>
-              <div className="text-2xl font-bold" style={{color:'#F43F5E'}}>{inr(strategy?.total_interest)}</div>
+              <div className="text-2xl font-bold" style={{color:'var(--text-bad)'}}>{inr(strategy?.total_interest)}</div>
             </div>
             <div className="card p-3 col-span-2 sm:col-span-1">
               <div className="text-xs text-[var(--ink-soft)]">Order</div>

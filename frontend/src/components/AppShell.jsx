@@ -119,13 +119,13 @@ export default function AppShell({ children }) {
       <nav aria-label="Main" className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--surface)] border-t border-[var(--border)] flex" data-testid="bottom-nav" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
         {bottomNav.map((it) => (
           <NavLink key={it.to} to={it.to} end={it.end} data-testid={it.tid} onClick={() => setMoreOpen(false)}
-            className={({ isActive }) => `flex-1 flex flex-col items-center gap-0.5 py-2 text-[10px] font-semibold ${isActive ? "text-[var(--blue)]" : "text-[var(--ink-soft)]"}`}>
+            className={({ isActive }) => `flex-1 flex flex-col items-center gap-0.5 py-2 text-[10px] font-semibold ${isActive ? "text-[var(--text-link)]" : "text-[var(--ink-soft)]"}`}>
             <it.icon size={20} strokeWidth={1.8} />
             {it.label}
           </NavLink>
         ))}
         <button aria-expanded={moreOpen} data-testid="bottomnav-more" onClick={() => setMoreOpen(o => !o)}
-          className={`flex-1 flex flex-col items-center gap-0.5 py-2 text-[10px] font-semibold ${moreOpen ? "text-[var(--blue)]" : "text-[var(--ink-soft)]"}`}>
+          className={`flex-1 flex flex-col items-center gap-0.5 py-2 text-[10px] font-semibold ${moreOpen ? "text-[var(--text-link)]" : "text-[var(--ink-soft)]"}`}>
           <MoreHorizontal size={20} strokeWidth={1.8} />
           More
         </button>
@@ -143,7 +143,7 @@ export default function AppShell({ children }) {
             <div className="grid grid-cols-3 gap-2">
               {moreItems.map((it) => (
                 <NavLink key={it.to} to={it.to} end={it.end} data-testid={`more-${it.tid}`} onClick={() => setMoreOpen(false)}
-                  className={({ isActive }) => `flex flex-col items-center gap-1.5 p-3 rounded-2xl border text-xs font-semibold text-center ${isActive ? "border-[var(--blue)] text-[var(--blue)]" : "border-[var(--border)] text-[var(--ink-soft)]"}`}>
+                  className={({ isActive }) => `flex flex-col items-center gap-1.5 p-3 rounded-2xl border text-xs font-semibold text-center ${isActive ? "border-[var(--blue)] text-[var(--text-link)]" : "border-[var(--border)] text-[var(--ink-soft)]"}`}>
                   <it.icon size={20} strokeWidth={1.7} />
                   {it.label}
                 </NavLink>

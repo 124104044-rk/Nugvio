@@ -58,7 +58,7 @@ export default function AuthPage({ mode }) {
             Your AI financial coach that rewards discipline instead of spending. Built for young India.
           </p>
         </div>
-        <div className="text-xs text-slate-500">Demo credentials pre-filled — just click Log in.</div>
+        <div className="text-xs text-slate-400">Demo credentials pre-filled — just click Log in.</div>
       </div>
 
       <div className="flex items-center justify-center p-6 paper-grain">
@@ -82,11 +82,11 @@ export default function AuthPage({ mode }) {
             <label htmlFor="auth-password" className="text-xs font-semibold text-[var(--ink-soft)]">Password</label>
             <input id="auth-password" data-testid="auth-password" type="password" className="input mt-1" value={password} onChange={e=>setPassword(e.target.value)} required minLength={isLogin ? undefined : 8} maxLength={isLogin ? 1024 : 72} autoComplete={isLogin ? "current-password" : "new-password"}/>
             {!isLogin && <p className="text-xs text-[var(--ink-soft)] mt-1">At least 8 characters.</p>}
-            {isLogin && emailOn && <Link to="/forgot" className="text-xs font-semibold text-[var(--blue)] inline-block mt-2" data-testid="forgot-link">Forgot password?</Link>}
+            {isLogin && emailOn && <Link to="/forgot" className="text-xs font-semibold text-[var(--text-link)] inline-block mt-2" data-testid="forgot-link">Forgot password?</Link>}
           </div>
           </>)}
 
-          {err && <div className="text-sm text-[var(--coral)] my-2" role="alert" data-testid="auth-error">{err}</div>}
+          {err && <div className="text-sm text-[var(--text-bad)] my-2" role="alert" data-testid="auth-error">{err}</div>}
 
           <button data-testid="auth-submit" disabled={busy} className="pill-btn btn-primary w-full mt-2">
             {busy ? "Please wait…" : isLogin ? "Log in" : verifying ? "Confirm and continue" : "Create account"}
@@ -112,9 +112,9 @@ export default function AuthPage({ mode }) {
 
           <div className="text-sm text-[var(--ink-soft)] mt-6 text-center">
             {isLogin ? (
-              <>New to NugVio? <Link to="/signup" className="font-semibold text-[var(--blue)]" data-testid="switch-signup">Create account</Link></>
+              <>New to NugVio? <Link to="/signup" className="font-semibold text-[var(--text-link)]" data-testid="switch-signup">Create account</Link></>
             ) : (
-              <>Already have an account? <Link to="/login" className="font-semibold text-[var(--blue)]" data-testid="switch-login">Log in</Link></>
+              <>Already have an account? <Link to="/login" className="font-semibold text-[var(--text-link)]" data-testid="switch-login">Log in</Link></>
             )}
           </div>
         </form>

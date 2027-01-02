@@ -70,11 +70,11 @@ export default function AuthCallback() {
           <p className="text-sm text-[var(--ink-soft)] mt-2">{link.message}</p>
           <label htmlFor="link-password" className="block text-xs font-semibold text-[var(--ink-soft)] mt-5">NugVio password</label>
           <input id="link-password" data-testid="link-password" type="password" autoComplete="current-password" required autoFocus className="input mt-1" value={password} onChange={(e) => setPassword(e.target.value)} />
-          {err && <div className="text-sm text-[var(--coral)] mt-2" role="alert" data-testid="link-error">{err}</div>}
+          {err && <div className="text-sm text-[var(--text-bad)] mt-2" role="alert" data-testid="link-error">{err}</div>}
           <button data-testid="link-submit" disabled={busy} className="pill-btn btn-primary w-full mt-4">{busy ? "Please wait…" : "Connect and log in"}</button>
           <button type="button" onClick={cancel} className="pill-btn btn-ghost w-full mt-2">Cancel</button>
           {emailOn ? (
-            <p className="text-xs text-[var(--ink-soft)] mt-4">Forgot it, or didn't create this account? <button type="button" data-testid="link-forgot" onClick={forgot} className="font-semibold text-[var(--blue)]">Get a code by email</button> and set a new password. That signs out everyone else.</p>
+            <p className="text-xs text-[var(--ink-soft)] mt-4">Forgot it, or didn't create this account? <button type="button" data-testid="link-forgot" onClick={forgot} className="font-semibold text-[var(--text-link)]">Get a code by email</button> and set a new password. That signs out everyone else.</p>
           ) : (
             <p className="text-xs text-[var(--ink-soft)] mt-4">Didn't create this account? Someone else may have used your email address. Choose Cancel, and don't guess the password.</p>
           )}

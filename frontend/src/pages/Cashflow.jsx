@@ -110,10 +110,10 @@ export default function Cashflow() {
                 <div className="text-sm font-semibold truncate">{e.name}</div>
                 <div className="text-xs text-[var(--ink-soft)]">{dueText(e)} · {e.category}</div>
               </div>
-              <div className="font-bold whitespace-nowrap" style={{ color: e.type !== "income" ? "inherit" : e.status === "overdue" ? "var(--ink-soft)" : "#15803D" }}>{e.type === "income" ? "+" : "−"}{inr(e.amount)}</div>
+              <div className="font-bold whitespace-nowrap" style={{ color: e.type !== "income" ? "inherit" : e.status === "overdue" ? "var(--ink-soft)" : "var(--text-good)" }}>{e.type === "income" ? "+" : "−"}{inr(e.amount)}</div>
             </div>
           ))}
-          {!(d.upcoming ?? []).length && <p className="text-sm text-[var(--ink-soft)]">No recurring bills or income in the next 30 days. <Link to="/app/recurring" className="font-semibold text-[var(--blue)]">Add one</Link></p>}
+          {!(d.upcoming ?? []).length && <p className="text-sm text-[var(--ink-soft)]">No recurring bills or income in the next 30 days. <Link to="/app/recurring" className="font-semibold text-[var(--text-link)]">Add one</Link></p>}
         </div>
       )}
 

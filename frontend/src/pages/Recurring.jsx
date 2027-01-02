@@ -81,7 +81,7 @@ export default function Recurring() {
         </div>
         <div className="card p-5" data-testid="recurring-stat-monthly">
           <div className="text-xs text-[var(--ink-soft)]">Going out per month, on average</div>
-          <div className="text-3xl font-bold" style={{color:'var(--coral)'}}>{inr(data.monthly_committed)}</div>
+          <div className="text-3xl font-bold" style={{color:'var(--text-bad)'}}>{inr(data.monthly_committed)}</div>
         </div>
         <div className={`card p-5 ${dueCount ? 'nudge-orange' : 'nudge-green'}`} data-testid="recurring-stat-due">
           <div className="text-xs text-[var(--ink-soft)]">Due today or overdue</div>
@@ -118,7 +118,7 @@ export default function Recurring() {
           <div key={r.id} className={`grid grid-cols-12 gap-2 p-4 items-center border-b border-[var(--border)] ${r.is_due ? 'bg-orange-50' : ''} ${!r.active ? 'opacity-60' : ''} animate-slide`} style={{animationDelay:`${i*20}ms`}}>
             <div className="col-span-3">
               <div className="font-semibold">{r.name}</div>
-              {r.is_due && <div className="text-xs font-semibold" style={{color:'var(--orange)'}}>Due now</div>}
+              {r.is_due && <div className="text-xs font-semibold" style={{color:'var(--text-warn)'}}>Due now</div>}
             </div>
             <div className="col-span-2">
               <span className="chip"><span className="tag-dot" style={{background: categoryColor(r.category)}}/>{r.category}</span>
@@ -131,7 +131,7 @@ export default function Recurring() {
             </div>
             <div className="col-span-2 text-sm flex items-center gap-1"><CalendarDays size={14}/> {OFTEN[r.frequency] || r.frequency}</div>
             <div className="col-span-2 text-sm">{showDate(r.next_due)}</div>
-            <div className="col-span-1 text-right font-bold" style={{color: r.type === "income" ? "#15803D" : "inherit"}}>{r.type === "income" ? "+" : ""}{inr(r.amount)}</div>
+            <div className="col-span-1 text-right font-bold" style={{color: r.type === "income" ? "var(--text-good)" : "inherit"}}>{r.type === "income" ? "+" : ""}{inr(r.amount)}</div>
             <div className="col-span-2 flex justify-end gap-1">
               <button data-testid={`rec-post-${r.id}`} onClick={()=>post(r)} disabled={!r.active || busy} className="p-2 rounded-full hover:bg-slate-100" title="Add to transactions now" aria-label={`Add ${r.name} to transactions now`}><Play size={16} color="#2563EB"/></button>
               <button data-testid={`rec-toggle-${r.id}`} onClick={()=>toggle(r)} className="p-2 rounded-full hover:bg-slate-100" title={r.active?"Pause":"Resume"} aria-label={`${r.active ? "Pause" : "Resume"} ${r.name}`}>
