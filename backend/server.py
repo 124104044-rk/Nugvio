@@ -266,8 +266,11 @@ async def _start_password_session(request: Request, response: Response, user: di
     return token
 
 def allowed_origins() -> list:
+    """The websites that may use the API with a login. "*" is ignored: combined with cookies it would let
+    any website read a signed-in visitor's data. Without a usable value only local development works."""
     # Strip whitespace so "a.com , b.com" in the env var still matches exactly.
-    return [o.strip() for o in os.environ.get("CORS_ORIGINS", "*").split(",") if o.strip()]
+    listed = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip() not in ("", "*")]
+    return listed or ["http://localhost:3000"]
 
 def _block_cross_site(request: Request) -> None:
     """Browsers attach cookies even when another website sends the request (CSRF). Refuse changes
@@ -276,7 +279,7 @@ def _block_cross_site(request: Request) -> None:
     if request.method in ("GET", "HEAD", "OPTIONS") or request.headers.get("Authorization"):
         return
     origin, allowed = request.headers.get("origin"), allowed_origins()
-    if origin and "*" not in allowed and origin not in allowed:
+    if origin and origin not in allowed:
         raise HTTPException(403, "This request came from an unknown website and was blocked.")
 
 async def _authenticate(request: Request) -> dict:
@@ -3860,3 +3863,5 @@ app.add_middleware(
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+if os.environ.get("CORS_ORIGINS", "").strip() in ("", "*"):
+    logger.error("CORS_ORIGINS is missing or *: only http://localhost:3000 may use this API. Set it to your website's exact address.")

@@ -146,3 +146,16 @@ def test_cors_origins_with_stray_spaces_still_match():
         for origin in (ORIGIN, "https://preview.example.vercel.app"):
             r = c.get("/api/", headers={"Origin": origin})
             assert r.headers.get("access-control-allow-origin") == origin
+
+
+@pytest.mark.parametrize("value", ["*", "", " * , ", "https://a.in, *"])
+def test_star_never_opens_the_api_to_every_website(value):
+    """With login cookies, "*" would let any website read a signed-in visitor's data."""
+    client = TestClient(_load_server(value).app, base_url="https://testserver")
+    token = client.post("/api/auth/register", json={"name": "T", "email": "t@x.in", "password": "Passw0rd!"}).json()["token"]
+    client.cookies.clear()
+    evil = {"Origin": "https://evil.example", "Cookie": f"access_token={token}"}
+    assert "access-control-allow-origin" not in client.get("/api/expenses", headers=evil).headers       # the browser hides the answer
+    assert client.post("/api/expenses", headers=evil, json={"description": "x", "amount": 1}).status_code == 403
+    good = "https://a.in" if "a.in" in value else "http://localhost:3000"
+    assert client.get("/api/", headers={"Origin": good}).headers["access-control-allow-origin"] == good
