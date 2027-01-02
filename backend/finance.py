@@ -429,8 +429,6 @@ def payday_outlook(today: date, balance: Optional[float], spending: list, recurr
             names = ", ".join(dict.fromkeys(e["name"] for e in later[:3]))
             act.append({"text": f"Pausing {names} until payday would keep {rupees(sum(e['amount'] for e in later))} free.",
                         "route": "/app/recurring", "label": "Review"})
-    if out["status"] in ("enough", "bills_covered"):
-        act.append({"text": f"After bills, {rupees(per_day)} a day lasts until payday.", "route": "/app/expenses", "label": "Add spending"})
     return out
 
 

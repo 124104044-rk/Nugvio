@@ -5,6 +5,7 @@ import { Plus, Trash2, Sparkles, Pencil, Search, X } from "lucide-react";
 import { inr, sym } from "@/lib/currency";
 import { categoryColor, EXPENSE_CATEGORIES, INCOME_SOURCES } from "@/lib/categories";
 import { dayOf, isoDay, showDate } from "@/lib/dates";
+import { postOnce } from "@/lib/postOnce";
 import { confirmDelete } from "@/lib/useLoad";
 import ImportMessages from "@/components/ImportMessages";
 
@@ -13,6 +14,8 @@ export const splitAmount = (s) => {
   const m = /^(.*\S)\s+(?:₹|rs\.?\s?)?(\d[\d,]*(?:\.\d{1,2})?)$/i.exec(s.trim());
   return m ? [m[1], m[2].replace(/,/g, "")] : [s.trim(), ""];
 };
+
+const PAGE = 200; // how many transactions the server sends at a time
 
 export default function Expenses() {
   const [rows, setRows] = useState([]);
@@ -35,14 +38,18 @@ export default function Expenses() {
   const latest = useRef(0);
 
   const [loaded, setLoaded] = useState(false);
+  const [more, setMore] = useState(false); // true: older transactions exist beyond the ones shown
+  const query = useRef("");
 
   // Stable fetcher (uses only state setters), so the mount effect runs exactly once.
-  const fetchRows = useCallback(async (query) => {
+  const fetchRows = useCallback(async (q, skip = 0) => {
     const call = ++latest.current; // while typing in search, an older reply must not replace a newer one
+    query.current = q;
     try {
-      const { data } = await api.get(`/expenses?${query}`);
+      const { data } = await api.get(`/expenses?${q}${skip ? `${q ? "&" : ""}skip=${skip}` : ""}`);
       if (call !== latest.current) return;
-      setRows(data);
+      setRows((old) => (skip ? [...old, ...data.filter((r) => !old.some((o) => o.id === r.id))] : data));
+      setMore(data.length === PAGE);
       setLoaded(true);
     } catch (e) {
       toast.error(apiErrorMessage(e, "Couldn't load your transactions. Please try again."));
@@ -118,7 +125,7 @@ export default function Expenses() {
         cancelEdit();
       } else {
         // Today is left out so the server records the time too, keeping the newest entry on top.
-        await api.post("/expenses", { description: name, amount: parseFloat(typedAmount), category, type, ...(date && date !== isoDay() ? { date } : {}) });
+        await postOnce("/expenses", { description: name, amount: parseFloat(typedAmount), category, type, ...(date && date !== isoDay() ? { date } : {}) });
         setDesc(""); setAmt(""); setCat(type === "income" ? "Income" : ""); setDate(isoDay()); setAiHint(null);
         toast.success(type === "income" ? "Income added" : "Expense added");
       }
@@ -227,6 +234,7 @@ export default function Expenses() {
             </div>
           );
         })}
+        {more && <button type="button" data-testid="expenses-more" onClick={() => fetchRows(query.current, rows.length)} className="w-full p-4 text-sm font-semibold text-[var(--blue)]">Show older transactions</button>}
         {loaded && rows.length===0 && <div className="p-6 text-[var(--ink-soft)]">{hasFilters ? "No transactions match your filters." : "No transactions yet."}</div>}
       </div>
     </div>

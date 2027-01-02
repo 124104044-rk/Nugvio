@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useLoad } from "@/lib/useLoad";
 import { showDate } from "@/lib/dates";
 import LoadStatus from "@/components/LoadStatus";
@@ -16,9 +17,9 @@ export default function Recap() {
       `Saved: ${inr(d.saved)}`,
       `Spent: ${inr(d.spent)} (${d.spend_delta <= 0 ? "" : "+"}${inr(d.spend_delta)} vs last week)`,
       d.budget_used_pct != null ? `Budget used: ${d.budget_used_pct}%` : null,
-      `Goal progress: +${d.goal_progress_pct}%`,
+      d.goal_progress_pct != null ? `Goal progress: +${d.goal_progress_pct}%` : null,
       `Streak: ${d.streak_days} days`,
-      `Financial Health: ${d.health_score}${d.health_delta != null ? ` (${d.health_delta >= 0 ? "+" : ""}${d.health_delta})` : ""}`,
+      d.health_score == null ? null : `Financial Health: ${d.health_score}${d.health_delta != null ? ` (${d.health_delta >= 0 ? "+" : ""}${d.health_delta})` : ""}`,
     ].filter(Boolean).join("\n");
     try {
       await navigator.clipboard.writeText(t);
@@ -47,7 +48,7 @@ export default function Recap() {
     <div className="space-y-6 max-w-2xl">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <div className="font-hand text-2xl" style={{ color: "var(--coral)" }}>every sunday vibe —</div>
+          <div className="font-hand text-2xl" style={{ color: "var(--coral)" }}>the last 7 days —</div>
           <h1 className="text-4xl font-bold">Your Week in Money</h1>
           {d && <p className="text-[var(--ink-soft)] mt-1">{showDate(d.period.from)} to {showDate(d.period.to)}</p>}
         </div>
@@ -55,6 +56,13 @@ export default function Recap() {
       </div>
 
       <LoadStatus {...page} />
+      {d && d.has_data === false && (
+        <div className="card p-5 nudge-blue" data-testid="recap-empty">
+          <div className="font-semibold">Nothing recorded in the last two weeks</div>
+          <p className="text-sm text-[var(--ink-soft)] mt-1">That isn't the same as spending nothing. Add a few transactions and this page fills in.</p>
+          <Link to="/app/expenses" className="pill-btn btn-primary text-sm inline-block mt-3">Add transactions</Link>
+        </div>
+      )}
       {d && (
         <div className="card p-0 overflow-hidden" data-testid="recap-card">
           <Row icon={PiggyBank} color="#16A34A" label="Saved toward goals" value={inr(d.saved)} tid="recap-saved" />
@@ -63,15 +71,15 @@ export default function Recap() {
           {d.budget_used_pct != null && (
             <Row icon={Wallet} color={d.budget_used_pct > 90 ? "#F43F5E" : "#2563EB"} label="Monthly budget used" value={`${d.budget_used_pct}%`} tid="recap-budget" />
           )}
-          <Row icon={Target} color="#2563EB" label="Goal progress this week" value={`+${d.goal_progress_pct}%`} tid="recap-goals" />
+          {d.goal_progress_pct != null && <Row icon={Target} color="#2563EB" label="Goal progress this week" value={`+${d.goal_progress_pct}%`} tid="recap-goals" />}
           <Row icon={Flame} color="#F97316" label="Financial streak" value={`${d.streak_days} days`} tid="recap-streak" />
           <Row icon={HeartPulse} color="#F43F5E" label="Financial Health"
-            value={<span>{d.health_score}{d.health_delta != null && <span className="text-sm font-bold ml-1" style={{ color: d.health_delta >= 0 ? "#16A34A" : "#F43F5E" }}>({d.health_delta >= 0 ? "+" : ""}{d.health_delta})</span>}</span>} tid="recap-health" />
+            sub={d.health_score == null ? "Needs a few more records" : d.health_reason} value={<span>{d.health_score ?? "–"}{d.health_delta != null && <span className="text-sm font-bold ml-1" style={{ color: d.health_delta >= 0 ? "#16A34A" : "#F43F5E" }}>({d.health_delta >= 0 ? "+" : ""}{d.health_delta})</span>}</span>} tid="recap-health" />
         </div>
       )}
 
       <div className="card p-5 nudge-blue text-sm" data-testid="recap-note">
-        Come back every week — small consistent wins are how wealth actually happens.
+        The last seven days, today included, compared with the seven before.
       </div>
     </div>
   );

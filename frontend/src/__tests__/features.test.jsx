@@ -55,6 +55,7 @@ const type = (el, value) => act(async () => {
   el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
 });
 const submit = (form) => act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+const WITH_KEY = { headers: { "Idempotency-Key": expect.any(String) } };
 const serve = (routes) => api.get.mockImplementation((url) => (url in routes ? Promise.resolve({ data: routes[url] }) : Promise.reject(new Error("down"))));
 
 test("money and dates are formatted for India, and missing values are not shown as zero", () => {
@@ -104,7 +105,7 @@ test("an amount typed at the end of the description is understood", async () => 
   expect(toast.error).toHaveBeenCalledWith("Add what it was for and the amount.");
   await type($("expense-desc"), "Chai 20");
   await submit($("expense-form"));
-  expect(api.post).toHaveBeenCalledWith("/expenses", { description: "Chai", amount: 20, category: undefined, type: "expense" });
+  expect(api.post).toHaveBeenCalledWith("/expenses", { description: "Chai", amount: 20, category: undefined, type: "expense" }, WITH_KEY);
 });
 
 test("income keeps its source", async () => {

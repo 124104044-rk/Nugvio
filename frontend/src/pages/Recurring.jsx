@@ -3,11 +3,13 @@ import { api } from "@/lib/api";
 import { inr, sym } from "@/lib/currency";
 import { categoryColor, EXPENSE_CATEGORIES, INCOME_SOURCES } from "@/lib/categories";
 import { daysFromToday, showDate } from "@/lib/dates";
+import { postOnce } from "@/lib/postOnce";
 import { attempt, confirmDelete, useLoad } from "@/lib/useLoad";
 import LoadStatus from "@/components/LoadStatus";
 import { toast } from "sonner";
 import { Plus, Trash2, Play, Pause, Zap, CalendarDays } from "lucide-react";
 
+const OFTEN = { daily: "Daily", weekly: "Weekly", monthly: "Monthly", quarterly: "Every 3 months", half_yearly: "Every 6 months", yearly: "Yearly" };
 const EMPTY = { items: [], monthly_committed: 0 };
 
 export default function Recurring() {
@@ -27,8 +29,10 @@ export default function Recurring() {
   const add = async (e) => {
     e.preventDefault();
     if (!name.trim() || !amt || !nd) { toast.error("Add a name, an amount and the next date."); return; }
-    const ok = await attempt(() => api.post("/recurring", { name, amount: parseFloat(amt), category: cat, frequency: freq, next_due: nd, type }),
+    setBusy(true);
+    const ok = await attempt(() => postOnce("/recurring", { name, amount: parseFloat(amt), category: cat, frequency: freq, next_due: nd, type }),
       "Couldn't save this. Please try again.");
+    setBusy(false);
     if (!ok) return;
     setName(""); setAmt("");
     toast.success(type === "income" ? "Recurring income added" : "Recurring payment added");
@@ -76,7 +80,7 @@ export default function Recurring() {
           <div className="text-3xl font-bold">{data.items.filter(i=>i.active).length}</div>
         </div>
         <div className="card p-5" data-testid="recurring-stat-monthly">
-          <div className="text-xs text-[var(--ink-soft)]">Monthly commitment</div>
+          <div className="text-xs text-[var(--ink-soft)]">Going out per month, on average</div>
           <div className="text-3xl font-bold" style={{color:'var(--coral)'}}>{inr(data.monthly_committed)}</div>
         </div>
         <div className={`card p-5 ${dueCount ? 'nudge-orange' : 'nudge-green'}`} data-testid="recurring-stat-due">
@@ -90,16 +94,14 @@ export default function Recurring() {
           <button type="button" aria-pressed={type === "expense"} data-testid="rec-type-expense" onClick={() => pickType("expense")} className={`pill-btn text-xs px-3 py-1.5 ${type === "expense" ? "btn-primary" : "btn-ghost"}`}>Money out</button>
           <button type="button" aria-pressed={type === "income"} data-testid="rec-type-income" onClick={() => pickType("income")} className={`pill-btn text-xs px-3 py-1.5 ${type === "income" ? "btn-primary" : "btn-ghost"}`}>Money in</button>
         </div>
-        <input data-testid="rec-name" className="input md:col-span-3" aria-label="Name" maxLength={200} placeholder={type === "income" ? "Salary, allowance…" : "Rent, EMI, Netflix…"} value={name} onChange={e=>setName(e.target.value)} />
+        <input data-testid="rec-name" className="input md:col-span-3" aria-label="Name" maxLength={200} placeholder={type === "income" ? "Salary, allowance…" : "Rent, EMI, college fee…"} value={name} onChange={e=>setName(e.target.value)} />
         <input data-testid="rec-amount" className="input md:col-span-2" aria-label="Amount" type="number" min="0.01" step="0.01" placeholder={`${sym()} amount`} value={amt} onChange={e=>setAmt(e.target.value)} />
         <select data-testid="rec-category" className="input md:col-span-2" value={cat} onChange={e=>setCat(e.target.value)} aria-label="Category">{(type === "income" ? INCOME_SOURCES : EXPENSE_CATEGORIES).map(c=><option key={c}>{c}</option>)}</select>
         <select aria-label="How often" data-testid="rec-frequency" className="input md:col-span-2" value={freq} onChange={e=>setFreq(e.target.value)}>
-          <option value="daily">Daily</option>
-          <option value="weekly">Weekly</option>
-          <option value="monthly">Monthly</option>
+          {Object.entries(OFTEN).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select>
         <input aria-label="Next date" data-testid="rec-next-due" className="input md:col-span-2" type="date" value={nd} onChange={e=>setNd(e.target.value)} />
-        <button aria-label="Add recurring item" data-testid="rec-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center gap-2"><Plus size={16}/></button>
+        <button disabled={busy} aria-label="Add recurring item" data-testid="rec-submit" className="pill-btn btn-primary md:col-span-1 flex items-center justify-center gap-2"><Plus size={16}/></button>
       </form>
 
       <div className="card p-0 overflow-x-auto" data-testid="recurring-list">
@@ -127,7 +129,7 @@ export default function Recurring() {
                 </select>
               )}
             </div>
-            <div className="col-span-2 text-sm capitalize flex items-center gap-1"><CalendarDays size={14}/> {r.frequency}</div>
+            <div className="col-span-2 text-sm flex items-center gap-1"><CalendarDays size={14}/> {OFTEN[r.frequency] || r.frequency}</div>
             <div className="col-span-2 text-sm">{showDate(r.next_due)}</div>
             <div className="col-span-1 text-right font-bold" style={{color: r.type === "income" ? "#15803D" : "inherit"}}>{r.type === "income" ? "+" : ""}{inr(r.amount)}</div>
             <div className="col-span-2 flex justify-end gap-1">

@@ -194,6 +194,7 @@ def make_token(user_id: str, email: str, session_version: int = 0) -> str:
         "sv": session_version,
         "exp": now_utc() + timedelta(minutes=ACCESS_TTL_MIN),
         "iat": now_utc(),
+        "jti": uuid.uuid4().hex,       # makes every login token different
     }
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGO)
 
@@ -320,7 +321,12 @@ async def get_current_user(request: Request):
     """Every signed-in route depends on this. The part after `yield` runs when the route has finished:
     if the account was deleted meanwhile, anything this request saved is removed again."""
     user = await _authenticate(request)
-    wait = request_limiter.wait(user["id"])
+    # Many visitors share the demo account at the same time, so there each login is counted on its own.
+    who = user["id"]
+    if is_demo(user):
+        login = request.headers.get("authorization") or request.cookies.get("access_token") or ""
+        who += hashlib.sha256(login.encode()).hexdigest()
+    wait = request_limiter.wait(who)
     if wait:
         raise HTTPException(429, "That's a lot of requests. Please wait a moment and try again.", headers={"Retry-After": str(wait)})
     try:
@@ -2029,7 +2035,10 @@ async def projection(user: dict = Depends(get_current_user), years: int = Query(
 async def cashflow_predict(user: dict = Depends(get_current_user)):
     """30-day forecast from the user's own records (see finance.forecast_cashflow)."""
     uid, today = user["id"], today_ist()
-    rows = await load_transactions(uid, today - timedelta(days=29), income=True)
+    first = today - timedelta(days=29)
+    loaded = await load_transactions(uid, min(first, month_start()), income=True)
+    rows = [e for e in loaded if e["day"] >= first]
+    this_month = [e for e in loaded if month_start() <= e["day"] <= today]
     spending = [e for e in rows if e.get("type") != "income"]
     received = [e["amount"] for e in rows if e.get("type") == "income" and e["day"] <= today]
     recurring = await db.recurring.find({"user_id": uid, "active": True}, PUBLIC).to_list(100)
@@ -2045,6 +2054,9 @@ async def cashflow_predict(user: dict = Depends(get_current_user)):
     days = [day for a in assets if a.get("kind") in ("Bank", "Cash", "Savings") and (day := local_day(a.get("updated_at") or a.get("created_at")))]
     result["balance_updated"] = min(days).isoformat() if days else None
     result["balance_age_days"] = max(0, (today - min(days)).days) if days else None
+    result["this_month"] = {"received": round(sum(e["amount"] for e in this_month if e.get("type") == "income"), 2),
+                            "spent": round(sum(e["amount"] for e in this_month if e.get("type") != "income"), 2),
+                            "has_data": bool(this_month)}        # False: nothing recorded, not "spent ₹0"
     _require_finite(result)
     return result
 

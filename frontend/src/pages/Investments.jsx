@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { inr, inrShort, sym } from "@/lib/currency";
 import { isoDay, showDate } from "@/lib/dates";
+import { postOnce } from "@/lib/postOnce";
 import { attempt, confirmDelete } from "@/lib/useLoad";
 import LoadStatus from "@/components/LoadStatus";
 import { toast } from "sonner";
@@ -42,7 +43,7 @@ export default function Investments() {
   const addHolding = async (e) => {
     e.preventDefault();
     if (!hForm.name.trim() || !hForm.units || !hForm.avg_price || !hForm.current_price) { toast.error("Fill in every box to add a holding."); return; }
-    if (!await attempt(() => api.post("/investments/holdings", {
+    if (!await attempt(() => postOnce("/investments/holdings", {
       name: hForm.name, kind: hForm.kind,
       units: parseFloat(hForm.units), avg_price: parseFloat(hForm.avg_price), current_price: parseFloat(hForm.current_price),
     }), "Couldn't add the holding. Please try again.")) return;
@@ -54,7 +55,7 @@ export default function Investments() {
   const addSip = async (e) => {
     e.preventDefault();
     if (!sForm.name.trim() || !sForm.monthly_amount || !sForm.start_date || sForm.expected_return === "") { toast.error("Fill in every box to add a SIP."); return; }
-    if (!await attempt(() => api.post("/investments/sips", {
+    if (!await attempt(() => postOnce("/investments/sips", {
       name: sForm.name, monthly_amount: parseFloat(sForm.monthly_amount),
       start_date: sForm.start_date, expected_return: parseFloat(sForm.expected_return),
     }), "Couldn't add the SIP. Please try again.")) return;

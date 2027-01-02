@@ -22,7 +22,7 @@ export default function ActionCenter() {
       <div>
         <div className="font-hand text-2xl" style={{ color: "var(--coral)" }}>your money, decoded —</div>
         <h1 className="text-4xl font-bold">What should I do today?</h1>
-        <p className="text-[var(--ink-soft)] mt-1">Every insight comes with one clear action. Do them, watch your score climb.</p>
+        <p className="text-[var(--ink-soft)] mt-1">The most urgent first. Each one comes with a next step.</p>
       </div>
 
       {(insights.error || score.error) && (
@@ -64,14 +64,24 @@ export default function ActionCenter() {
                 <div key={c.key} data-testid={`score-comp-${c.key}`}>
                   <div className="flex justify-between text-sm mb-1">
                     <span>{c.label}</span>
-                    <b>{c.points}/{c.max}</b>
+                    <b>{c.counted === false ? "Not counted" : `${c.points}/${c.max}`}</b>
                   </div>
-                  <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                  {c.counted !== false && <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
                     <div className="h-full rounded-full" style={{ width: `${c.pct}%`, background: c.pct >= 70 ? "#16A34A" : c.pct >= 40 ? "#F97316" : "#F43F5E" }} />
-                  </div>
+                  </div>}
+                  {c.how && <div className="text-xs text-[var(--ink-soft)] mt-1">{c.how}</div>}
                 </div>
               ))}
             </div>
+            {breakdown && breakdown.overall == null && (
+              <p className="text-sm mt-4" data-testid="score-none">No score yet: only {breakdown.counted} of {breakdown.parts} parts have data. A score from so little would be misleading.</p>
+            )}
+            {breakdown?.changes?.length > 0 && (
+              <div className="text-sm mt-4" data-testid="score-changes">
+                <div className="font-semibold">Since last week{breakdown.delta != null ? ` (${breakdown.delta >= 0 ? "+" : ""}${breakdown.delta})` : ""}</div>
+                <ul className="list-disc pl-5 text-[var(--ink-soft)]">{breakdown.changes.map((c) => <li key={c}>{c}</li>)}</ul>
+              </div>
+            )}
             {breakdown?.missing?.length > 0 && (
               <p className="text-xs text-[var(--ink-soft)] mt-4" data-testid="score-missing">
                 Based only on what you've added. Still missing: {breakdown.missing.join(", ")}.
@@ -80,9 +90,9 @@ export default function ActionCenter() {
             <p className="text-xs text-[var(--ink-soft)] mt-2">This is NugVio's own learning score. It is not a credit score.</p>
           </div>
 
-          {breakdown && <div className="card tint-blue p-6" data-testid="score-target-card">
-            <div className="flex items-center gap-2 font-semibold"><Sparkles size={16} color="#2563EB" /> Get to {breakdown?.target ?? 80}</div>
-            <p className="text-sm text-[var(--ink-soft)] mt-1">Complete these {breakdown?.actions?.length ?? 3} actions to raise your score:</p>
+          {breakdown?.actions?.length > 0 && <div className="card tint-blue p-6" data-testid="score-target-card">
+            <div className="flex items-center gap-2 font-semibold"><Sparkles size={16} color="#2563EB" /> What would raise it</div>
+            <p className="text-sm text-[var(--ink-soft)] mt-1">The parts with the most room:</p>
             <div className="mt-3 space-y-2">
               {(breakdown?.actions ?? []).map((a, i) => (
                 <div key={i} className="card p-3 bg-white" data-testid={`score-action-${i}`}>

@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
+import { postOnce } from "@/lib/postOnce";
 import { inr, sym } from "@/lib/currency";
 import { daysFromToday } from "@/lib/dates";
 import { attempt, useLoad } from "@/lib/useLoad";
@@ -9,15 +11,25 @@ import { toast } from "sonner";
 import { ShieldCheck, ShieldAlert, Plus } from "lucide-react";
 
 export default function Emergency() {
-  const [months, setM] = useState(6);
+  const { user, setUser } = useAuth();
+  const [months, setM] = useState(user?.emergency_months || 6);
+  const [busy, setBusy] = useState(false);
   const page = useLoad(`/emergency-fund?months=${months}`);
   const d = page.data;
   const load = page.reload;
   const [amt, setAmt] = useState("");
 
+  const pickMonths = async (m) => {
+    setM(m);
+    const me = await attempt(() => api.patch("/me", { emergency_months: m }), "Couldn't save your target. Please try again.");
+    if (me) setUser(me);
+  };
+
   const createGoal = async () => {
-    const ok = await attempt(() => api.post("/goals", { title: "Emergency Fund", target_amount: Math.max(10000, Math.round(d.recommended)), target_date: daysFromToday(365), icon: "shield" }),
+    setBusy(true);
+    const ok = await attempt(() => postOnce("/goals", { emergency: true, title: "Emergency Fund", target_amount: Math.max(10000, Math.round(d.recommended)), target_date: daysFromToday(365), icon: "shield" }),
       "Couldn't create the goal. Please try again.");
+    setBusy(false);
     if (!ok) return;
     toast.success("Emergency Fund goal created");
     load();
@@ -26,10 +38,12 @@ export default function Emergency() {
   const contribute = async () => {
     const v = parseFloat(amt);
     if (!(v > 0) || !d?.goal_id) return;
-    const data = await attempt(() => api.post(`/goals/${d.goal_id}/contribute`, { amount: v }), "Couldn't add the money. Please try again.");
+    setBusy(true);
+    const data = await attempt(() => postOnce(`/goals/${d.goal_id}/contribute`, { amount: v }), "Couldn't add the money. Please try again.");
+    setBusy(false);
     if (!data) return;
     setAmt("");
-    toast.success(data.earned_points ? `+${data.earned_points} NugPoints. Fund topped up` : "Fund topped up");
+    toast.success(data.replayed ? "That was already saved" : data.earned_points ? `+${data.earned_points} NugPoints. Fund topped up` : "Fund topped up");
     load();
   };
 
@@ -47,7 +61,7 @@ export default function Emergency() {
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm text-[var(--ink-soft)]">Cover</span>
         {[3, 6, 9, 12].map((m) => (
-          <button key={m} aria-pressed={months === m} data-testid={`ef-months-${m}`} onClick={() => setM(m)} className={`pill-btn text-sm ${months === m ? "btn-primary" : "btn-ghost"}`}>{m} months</button>
+          <button key={m} aria-pressed={months === m} data-testid={`ef-months-${m}`} onClick={() => pickMonths(m)} className={`pill-btn text-sm ${months === m ? "btn-primary" : "btn-ghost"}`}>{m} months</button>
         ))}
         <span className="text-sm text-[var(--ink-soft)]">of essentials</span>
       </div>
@@ -114,7 +128,7 @@ export default function Emergency() {
               <div className="font-semibold">No emergency fund goal yet</div>
               <div className="text-sm text-[var(--ink-soft)]">Create one and every rupee you add earns NugPoints.</div>
             </div>
-            <button data-testid="ef-create-goal" onClick={createGoal} className="pill-btn btn-primary inline-flex items-center gap-2"><Plus size={16} /> Create Emergency Fund goal</button>
+            <button data-testid="ef-create-goal" onClick={createGoal} disabled={busy} className="pill-btn btn-primary inline-flex items-center gap-2"><Plus size={16} /> Create Emergency Fund goal</button>
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-3">
@@ -123,7 +137,7 @@ export default function Emergency() {
               <div className="text-sm text-[var(--ink-soft)]">Contributions count toward your fund and earn NugPoints.</div>
             </div>
             <input data-testid="ef-contrib-input" className="input !w-40" aria-label="Amount to add" type="number" min="1" placeholder={`${sym()} amount`} value={amt} onChange={(e) => setAmt(e.target.value)} />
-            <button data-testid="ef-contrib-btn" onClick={contribute} className="pill-btn btn-orange whitespace-nowrap">Add to fund →</button>
+            <button data-testid="ef-contrib-btn" onClick={contribute} disabled={busy} className="pill-btn btn-orange whitespace-nowrap">Add to fund →</button>
           </div>
         )}
       </div>}

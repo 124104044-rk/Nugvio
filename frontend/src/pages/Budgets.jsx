@@ -11,6 +11,7 @@ export default function Budgets() {
   const [alerts, setAlerts] = useState([]);
   const [cat, setCat] = useState("Food");
   const [limit, setLimit] = useState("");
+  const [ideas, setIdeas] = useState([]);
 
   const [loaded, setLoaded] = useState(false);
 
@@ -20,6 +21,7 @@ export default function Budgets() {
       setRows(b.data);
       setAlerts(a.data.alerts || []);
       setLoaded(true);
+      api.get("/budgets/suggestions").then((r) => setIdeas(Array.isArray(r?.data) ? r.data : []), () => {}); // extra: the page works without it
     } catch (e) {
       toast.error(apiErrorMessage(e, "Couldn't load your budgets. Please try again."));
     }
@@ -82,6 +84,16 @@ export default function Budgets() {
         <button data-testid="budget-submit" className="pill-btn btn-primary md:col-span-2 flex items-center justify-center gap-2"><Plus size={16}/> Save</button>
       </form>
 
+      {ideas.length > 0 && (
+        <div className="card p-5" data-testid="budget-ideas">
+          <div className="font-semibold">Starting points from your own spending</div>
+          <p className="text-sm text-[var(--ink-soft)] mb-3">Your monthly average, rounded up. Pick one, then lower it if you want to spend less.</p>
+          <div className="flex flex-wrap gap-2">
+            {ideas.map((s) => <button key={s.category} type="button" data-testid={`budget-idea-${s.category}`} onClick={() => { setCat(s.category); setLimit(String(s.monthly_limit)); }} className="pill-btn btn-ghost text-sm">{s.category} {inr(s.monthly_limit)}</button>)}
+          </div>
+        </div>
+      )}
+
       <div className="grid md:grid-cols-2 gap-4">
         {rows.map((b, i) => {
           const pct = Math.min(100, (b.spent / b.monthly_limit) * 100);
@@ -98,7 +110,7 @@ export default function Budgets() {
                 <div className="h-2 rounded-full" style={{width:`${pct}%`, background: barColor(pct)}}/>
               </div>
               <div className="text-xs mt-2" style={{color: barColor(pct)}}>
-                {pct >= 100 ? "Overshoot — pause spending" : pct >= 80 ? "Almost there — cool it" : "On track"}
+                {pct >= 100 ? "Limit reached" : pct >= 80 ? "Almost at the limit" : "On track"}
               </div>
             </div>
           );

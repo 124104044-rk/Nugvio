@@ -129,6 +129,13 @@ def test_runaway_script_is_slowed_down_without_touching_others(app):  # noqa: F8
     app.get("/checkin/status", h=h2)
 
 
+def test_demo_visitors_do_not_slow_each_other_down(app, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("ADMIN_EMAIL", "t@x.in")
+    other = {"Authorization": "Bearer " + app.server.pyjwt.encode({"sub": app.uid, "exp": 4102444800, "n": 2}, app.server.JWT_SECRET, algorithm="HS256")}
+    assert [app.c.get("/api/checkin/status", headers=app.h).status_code for _ in range(301)][-1] == 429
+    app.get("/checkin/status", h=other)
+
+
 def test_api_description_is_not_public(app):  # noqa: F811
     for path in ("/docs", "/redoc", "/openapi.json"):
         assert app.c.get(path).status_code == 404

@@ -5,6 +5,7 @@ import { useLoad } from "@/lib/useLoad";
 import { inr, inrShort, moneyText } from "@/lib/currency";
 import { showDate } from "@/lib/dates";
 import LoadStatus from "@/components/LoadStatus";
+import PaydayCard from "@/components/PaydayCard";
 
 const STATUS = {
   enough: { cls: "nudge-green", title: "Your expected income covers the next 30 days" },
@@ -39,6 +40,7 @@ export default function Cashflow() {
         <p className="text-[var(--ink-soft)] mt-1">An estimate of the next 30 days, worked out only from what you've recorded.</p>
       </div>
       <LoadStatus {...page} />
+      <PaydayCard data={d} details />
 
       {m && (
         <div className={`card p-6 ${status.cls}`} data-testid="month-check">

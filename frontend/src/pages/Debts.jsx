@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, apiErrorMessage } from "@/lib/api";
 import { inr, sym } from "@/lib/currency";
+import { postOnce } from "@/lib/postOnce";
 import { confirmDelete } from "@/lib/useLoad";
 import { toast } from "sonner";
-import { Plus, Trash2, Zap, PartyPopper } from "lucide-react";
+import { Pencil, Plus, Trash2, Zap, PartyPopper } from "lucide-react";
 import { LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip } from "recharts";
 
 
@@ -18,6 +19,8 @@ export default function Debts() {
   const [strategy, setStrategy] = useState(null);
   const [payAmt, setPayAmt] = useState({});
   const [impact, setImpact] = useState(null);
+  const [edit, setEdit] = useState(null); // the debt being changed
+  const [busy, setBusy] = useState(false); // true while saving, so a double tap does nothing
 
   const [loaded, setLoaded] = useState(false);
   const loadRows = async () => {
@@ -39,14 +42,30 @@ export default function Debts() {
   const add = async (e) => {
     e.preventDefault();
     if (!name || !bal || apr === "" || minp === "") { toast.error("Fill in all four boxes. Use 0 if there is no interest."); return; }
+    setBusy(true);
     try {
-      await api.post("/debts", { name, balance: parseFloat(bal), apr: parseFloat(apr), min_payment: parseFloat(minp) });
+      await postOnce("/debts", { name, balance: parseFloat(bal), apr: parseFloat(apr), min_payment: parseFloat(minp) });
       setName(""); setBal(""); setApr(""); setMinp("");
       toast.success("Debt added");
       loadRows();
     } catch (err) {
       toast.error(apiErrorMessage(err, "Couldn't add the debt. Please try again."));
     }
+    setBusy(false);
+  };
+  const saveEdit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await api.patch(`/debts/${edit.id}`, { name: edit.name, balance: parseFloat(edit.balance), apr: parseFloat(edit.apr), min_payment: parseFloat(edit.min_payment) });
+      setEdit(null);
+      toast.success("Debt updated");
+      await loadRows();
+      loadStrategy();
+    } catch (err) {
+      toast.error(apiErrorMessage(err, "Couldn't update the debt. Please try again."));
+    }
+    setBusy(false);
   };
   const del = async (d) => {
     if (!confirmDelete(`"${d.name}"`)) return;
@@ -57,11 +76,14 @@ export default function Debts() {
   const quickPay = async (d, amount) => {
     const amt = parseFloat(amount);
     if (!amt || amt <= 0) return;
+    setBusy(true);
     try {
-      const { data } = await api.post(`/debts/${d.id}/pay`, { amount: amt });
+      const { data } = await postOnce(`/debts/${d.id}/pay`, { amount: amt });
       setPayAmt({ ...payAmt, [d.id]: "" });
       setImpact({ ...data, debt_name: d.name });
-      if (data.paid_off) {
+      if (data.replayed) {
+        toast.info("That payment was already saved");
+      } else if (data.paid_off) {
         toast.success(`🎉 '${d.name}' is fully paid off! +${data.earned_points} NugPoints`);
       } else {
         toast.success(`${inr(data.paid)} recorded on ${d.name}${data.earned_points ? ` · +${data.earned_points} NugPoints` : ""}`);
@@ -71,13 +93,14 @@ export default function Debts() {
     } catch (e) {
       toast.error(apiErrorMessage(e, "Couldn't record the payment. Please try again."));
     }
+    setBusy(false);
   };
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-4xl font-bold">Debt Optimizer</h1>
-        <p className="text-[var(--ink-soft)] mt-1">Kill high-interest debt first. Or knock small ones for motivation. Pick your fighter.</p>
+        <p className="text-[var(--ink-soft)] mt-1">Pay the highest interest first to spend the least, or the smallest debt first for quick wins.</p>
       </div>
 
       <form onSubmit={add} className="card p-6 grid md:grid-cols-12 gap-3" data-testid="debt-form">
@@ -85,7 +108,7 @@ export default function Debts() {
         <input data-testid="debt-balance" className="input md:col-span-2" aria-label="Balance" type="number" min="1" step="0.01" placeholder={`Balance ${sym()}`} value={bal} onChange={e=>setBal(e.target.value)} />
         <input data-testid="debt-apr" className="input md:col-span-2" aria-label="Interest rate per year" type="number" min="0" step="0.01" placeholder="APR %" value={apr} onChange={e=>setApr(e.target.value)} />
         <input data-testid="debt-min" className="input md:col-span-2" aria-label="Minimum monthly payment" type="number" min="0" step="0.01" placeholder={`Min pay ${sym()}`} value={minp} onChange={e=>setMinp(e.target.value)} />
-        <button data-testid="debt-submit" className="pill-btn btn-primary md:col-span-2 flex items-center justify-center gap-2"><Plus size={16}/> Add</button>
+        <button data-testid="debt-submit" disabled={busy} className="pill-btn btn-primary md:col-span-2 flex items-center justify-center gap-2"><Plus size={16}/> Add</button>
       </form>
 
       {impact && (
@@ -95,11 +118,11 @@ export default function Debts() {
             <div className="flex-1">
               <div className="font-semibold">
                 {impact.paid_off
-                  ? <>'{impact.debt_name}' fully paid off — incredible!</>
+                  ? <>'{impact.debt_name}' is fully paid off!</>
                   : <>{inr(impact.paid)} paid on '{impact.debt_name}'</>}
               </div>
               <div className="text-sm text-[var(--ink-soft)]">
-                {impact.interest_saved > 0 || impact.months_saved > 0 ? <>You just saved <b style={{color:'#16A34A'}}>{impact.months_saved} month{impact.months_saved===1?'':'s'}</b> and <b style={{color:'#16A34A'}}>{inr(impact.interest_saved)}</b> in future interest.</> : <>Your balance is now {inr(impact.new_balance)}.</>}{impact.earned_points > 0 && <> Earned <b>+{impact.earned_points} NugPoints</b>.</>}
+                {impact.interest_saved > 0 || impact.months_saved > 0 ? <>At your minimum payments, this saves about <b style={{color:'#16A34A'}}>{impact.months_saved} month{impact.months_saved===1?'':'s'}</b> and <b style={{color:'#16A34A'}}>{inr(impact.interest_saved)}</b> in future interest.</> : <>Your balance is now {inr(impact.new_balance)}.</>}{impact.earned_points > 0 && <> Earned <b>+{impact.earned_points} NugPoints</b>.</>}
               </div>
             </div>
             <button onClick={()=>setImpact(null)} className="text-xs font-semibold text-[var(--ink-soft)] hover:underline" data-testid="pay-impact-dismiss">Dismiss</button>
@@ -118,26 +141,39 @@ export default function Debts() {
                   <div className="font-semibold">{d.name} {d.balance <= 0 && <span className="text-xs font-bold px-2 py-0.5 rounded-full" style={{background:'#DCFCE7', color:'#166534'}}>Paid off</span>}</div>
                   <div className="text-xs text-[var(--ink-soft)]">{inr(d.balance)} · {d.apr}% APR · min {inr(d.min_payment)}</div>
                 </div>
+                <div className="flex">
+                <button onClick={() => setEdit(edit?.id === d.id ? null : { ...d })} aria-label={`Edit ${d.name}`} aria-expanded={edit?.id === d.id} data-testid={`debt-edit-${d.id}`} className="p-2 rounded-full hover:bg-slate-100"><Pencil size={16} color="#2563EB"/></button>
                 <button onClick={()=>del(d)} aria-label={`Delete ${d.name}`} data-testid={`debt-del-${d.id}`} className="p-2 rounded-full hover:bg-slate-100"><Trash2 size={16} color="#F43F5E"/></button>
+                </div>
               </div>
+              {edit?.id === d.id && (
+                <form onSubmit={saveEdit} className="grid grid-cols-2 gap-2 mt-2" data-testid={`debt-edit-form-${d.id}`}>
+                  <label className="text-xs">Name<input className="input text-sm" required maxLength={200} value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} /></label>
+                  <label className="text-xs">Balance now<input className="input text-sm" type="number" min="0" step="0.01" required value={edit.balance} onChange={(e) => setEdit({ ...edit, balance: e.target.value })} /></label>
+                  <label className="text-xs">Interest % a year<input className="input text-sm" type="number" min="0" step="0.01" required value={edit.apr} onChange={(e) => setEdit({ ...edit, apr: e.target.value })} /></label>
+                  <label className="text-xs">Minimum a month<input className="input text-sm" type="number" min="0" step="0.01" required value={edit.min_payment} onChange={(e) => setEdit({ ...edit, min_payment: e.target.value })} /></label>
+                  <button disabled={busy} className="pill-btn btn-primary text-sm">Save changes</button>
+                  <button type="button" onClick={() => setEdit(null)} className="pill-btn btn-ghost text-sm">Cancel</button>
+                </form>
+              )}
               {d.balance > 0 && (
                 <div className="mt-2 flex items-center gap-1.5 flex-wrap" data-testid={`debt-quickpay-${d.id}`}>
                   <Zap size={13} color="#F97316"/>
                   {[500, 1000, 2000].map(a => (
-                    <button key={a} data-testid={`debt-quick-${a}-${d.id}`} onClick={()=>quickPay(d, a)} className="pill-btn btn-ghost text-xs px-3 py-1">+{inr(a)}</button>
+                    <button key={a} data-testid={`debt-quick-${a}-${d.id}`} onClick={()=>quickPay(d, a)} disabled={busy} className="pill-btn btn-ghost text-xs px-3 py-1">+{inr(a)}</button>
                   ))}
                   <input data-testid={`debt-pay-input-${d.id}`} className="input text-xs !w-28 !py-1.5" aria-label={`Payment on ${d.name}`} type="number" min="1" placeholder={`${sym()} custom`}
                     value={payAmt[d.id] || ""} onChange={e=>setPayAmt({...payAmt, [d.id]: e.target.value})}/>
-                  <button data-testid={`debt-pay-btn-${d.id}`} onClick={()=>quickPay(d, payAmt[d.id])} className="pill-btn btn-orange text-xs px-3 py-1">Record</button>
+                  <button data-testid={`debt-pay-btn-${d.id}`} onClick={()=>quickPay(d, payAmt[d.id])} disabled={busy} className="pill-btn btn-orange text-xs px-3 py-1">Record</button>
                 </div>
               )}
             </div>
           ))}
-          {loaded && rows.length===0 && <div className="text-sm text-[var(--ink-soft)]">No debts. Cool.</div>}
+          {loaded && rows.length===0 && <div className="text-sm text-[var(--ink-soft)]">No debts recorded.</div>}
         </div>
 
         <div className="card p-6" data-testid="debt-strategy">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="text-lg font-semibold">Payoff plan</div>
             <div className="flex gap-2">
               <button data-testid="method-avalanche" aria-pressed={method==='avalanche'} onClick={()=>setMethod('avalanche')} className={`pill-btn text-sm ${method==='avalanche'?'btn-primary':'btn-ghost'}`}>Avalanche</button>

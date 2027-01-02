@@ -82,17 +82,17 @@ test("'Forgot password?' shows only when codes can be sent", async () => {
   expect($("forgot-link")).toBeNull();
 });
 
-test("a forgotten password is reset with the code, and the account gets a warning if it was never confirmed", async () => {
+test("a forgotten password is reset with the code", async () => {
   await open(<Forgot />);
   await type("forgot-email", "a@x.in");
   api.post.mockResolvedValueOnce({ data: { ticket: "T2" } });
   await submit("forgot-form");
   expect($("forgot-text").textContent).toContain("If a@x.in has a NugVio account");
   await type("email-code", "11112222"); await type("forgot-password", "N3w-password");
-  api.post.mockResolvedValueOnce({ data: { ok: true, google_linked: false, unconfirmed_before: true } });
+  api.post.mockResolvedValueOnce({ data: { ok: true, google_linked: false } });
   await submit("forgot-form");
   expect(api.post).toHaveBeenLastCalledWith("/auth/password/reset", { ticket: "T2", code: "11112222", new_password: "N3w-password" });
-  expect($("reset-check").textContent).toContain("someone else may have added things");
+  expect($("reset-done").textContent).toContain("Password changed");
   expect(localStorage.getItem(TOKEN_KEY)).toBeNull();
 });
 
@@ -125,7 +125,7 @@ test("Connect Google hands its proof to the reset, which connects both", async (
   api.post.mockResolvedValueOnce({ data: { ticket: "T4" } });
   await submit("forgot-form");
   await type("email-code", "11112222"); await type("forgot-password", "N3w-password");
-  api.post.mockResolvedValueOnce({ data: { ok: true, google_linked: true, unconfirmed_before: false } });
+  api.post.mockResolvedValueOnce({ data: { ok: true, google_linked: true } });
   await submit("forgot-form");
   expect(api.post.mock.calls.at(-1)[1].link_token).toBe("proof");
   expect($("reset-done").textContent).toContain("with Google or your new password");

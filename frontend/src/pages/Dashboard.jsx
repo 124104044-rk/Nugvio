@@ -3,10 +3,16 @@ import { api } from "@/lib/api";
 import { inr, moneyText } from "@/lib/currency";
 import { showDate } from "@/lib/dates";
 import SetupCard from "@/components/SetupCard";
+import PaydayCard from "@/components/PaydayCard";
+import QuickStart from "@/components/QuickStart";
 import { useAuth } from "@/lib/auth";
-import { Bot, TrendingUp, ShieldAlert, Trophy, ArrowRight, Coins } from "lucide-react";
+import { Bot, TrendingUp, ShieldAlert, Trophy, ArrowRight, Coins, Plus } from "lucide-react";
 import { RadialBarChart, RadialBar, PolarAngleAxis, ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip } from "recharts";
 import { Link } from "react-router-dom";
+
+const SKIP_KEY = "nugvio_quickstart_skipped";
+
+const QUICK = [["Add transaction", "/app/expenses"], ["Update balance", "/app/networth"], ["Add to a goal", "/app/goals"], ["Ask the Coach", "/app/coach"]];
 
 export default function Dashboard() {
   const { user } = useAuth();
@@ -17,6 +23,8 @@ export default function Dashboard() {
   const [expenses, setExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState([]);
+  const [visit, setVisit] = useState(0); // goes up after the first-time form, so the set-up list is asked for again
+  const [skipped, setSkipped] = useState(() => localStorage.getItem(SKIP_KEY) === "1");
 
   // Each card loads independently: one failing call must not blank the whole page
   // or make the other cards claim there is no data.
@@ -66,7 +74,24 @@ export default function Dashboard() {
         </div>
       )}
 
-      <SetupCard />
+      {/* The main question first. Someone who has recorded neither a balance nor an income gets a short form. */}
+      {cashflow?.payday?.needs?.length === 2 && !skipped
+        ? <QuickStart onDone={(data) => { setCashflow(data); setVisit((v) => v + 1); load(); }} onSkip={() => { localStorage.setItem(SKIP_KEY, "1"); setSkipped(true); }} />
+        : <PaydayCard data={cashflow} />}
+
+      {cashflow?.this_month?.has_data && (
+        <div className="grid grid-cols-2 md:grid-cols-3 gap-4" data-testid="dash-month">
+          <div className="card p-4"><div className="text-xs text-[var(--ink-soft)]">Received this month</div><div className="text-2xl font-bold" style={{ color: "#15803D" }}>{inr(cashflow.this_month.received)}</div></div>
+          <div className="card p-4"><div className="text-xs text-[var(--ink-soft)]">Spent this month</div><div className="text-2xl font-bold">{inr(cashflow.this_month.spent)}</div></div>
+          <div className="card p-4 col-span-2 md:col-span-1"><div className="text-xs text-[var(--ink-soft)]">Difference so far</div><div className="text-2xl font-bold">{inr(cashflow.this_month.received - cashflow.this_month.spent)}</div></div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2" data-testid="dash-quick">
+        {QUICK.map(([label, to]) => <Link key={to} to={to} className="pill-btn btn-ghost text-sm inline-flex items-center gap-1.5">{to === "/app/expenses" && <Plus size={14} />}{label}</Link>)}
+      </div>
+
+      <SetupCard key={visit} />
 
       {/* Top nudge banner */}
       {nudges[0] && (
@@ -100,11 +125,13 @@ export default function Dashboard() {
               </ResponsiveContainer>
             </div>
             <div>
-              <div className="text-6xl font-extrabold leading-none">{score?.overall ?? '–'}</div>
+              <div className="text-6xl font-extrabold leading-none" data-testid="dash-score">{score?.overall ?? '–'}</div>
               {!score && <div className="text-xs text-[var(--ink-soft)] mt-1">{emptyText("score", "")}</div>}
-              <div className="text-sm text-[var(--ink-soft)] mt-1">out of 100 · next stop {score?.target ?? 80}</div>
+              {score && (score.overall == null
+                ? <div className="text-sm text-[var(--ink-soft)] mt-1" data-testid="score-none">No score yet. It needs a few more records: {(score.missing ?? []).slice(0, 2).join(", ") || "spending, budgets or goals"}.</div>
+                : <div className="text-sm text-[var(--ink-soft)] mt-1">out of 100{score.change_reason ? ` · ${score.change_reason}` : ""}</div>)}
               <div className="mt-3 space-y-1 text-sm">
-                {(score?.components ?? []).slice(0, 3).map(c => (
+                {(score?.components ?? []).filter((c) => c.counted !== false).slice(0, 3).map(c => (
                   <div key={c.key} className="flex justify-between gap-6"><span>{c.label}</span><b>{c.points}/{c.max}</b></div>
                 ))}
               </div>
@@ -118,13 +145,13 @@ export default function Dashboard() {
           <div className="flex items-center gap-2"><Trophy size={18} color="#F43F5E"/> <div className="text-sm font-semibold">NugPoints Wallet</div></div>
           <div className="text-5xl font-extrabold mt-3">{user?.nug_points ?? 0}</div>
           <div className="text-xs text-[var(--ink-soft)] mt-1">Earned by saving, not spending</div>
-          <Link to="/app/rewards" className="pill-btn btn-orange text-sm mt-4 inline-block" data-testid="dash-redeem">Redeem →</Link>
+          <Link to="/app/rewards" className="pill-btn btn-orange text-sm mt-4 inline-block" data-testid="dash-redeem">See badges →</Link>
         </div>
 
         {/* Cash flow */}
         <div className="card p-6 col-span-12 md:col-span-4" data-testid="dash-cashflow">
           <div className="text-xs text-[var(--ink-soft)]">30-day cashflow forecast</div>
-          <div className="text-lg font-semibold">{cashflow ? `Avg daily spend ${inr(cashflow.avg_daily_spend ?? 0)}` : emptyText("cashflow", "No spending data yet.")}</div>
+          <div className="text-lg font-semibold">{cashflow?.avg_daily_spend > 0 ? `Avg daily spend ${inr(cashflow.avg_daily_spend)}` : cashflow ? "No everyday spending yet" : emptyText("cashflow", "No spending data yet.")}</div>
           {cashflow && !cashflow.forecast?.length ? (
             <p className="text-sm text-[var(--ink-soft)] mt-2" data-testid="dash-no-balance">
               <Link to="/app/networth" className="font-semibold text-[var(--blue)]">Add your bank balance</Link> to see where the month is heading.
@@ -165,7 +192,7 @@ export default function Dashboard() {
                 <div className="text-sm text-[var(--ink-soft)]">{moneyText(n.message)}</div>
               </div>
             ))}
-            {nudges.length <= 1 && <div className="text-sm text-[var(--ink-soft)]">{emptyText("nudges", "All quiet. Keep the discipline.")}</div>}
+            {nudges.length <= 1 && <div className="text-sm text-[var(--ink-soft)]">{emptyText("nudges", "Nothing else right now.")}</div>}
           </div>
         </div>
 

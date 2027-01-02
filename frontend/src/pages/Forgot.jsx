@@ -32,16 +32,13 @@ export default function Forgot() {
         <div className="w-full max-w-sm card p-8" data-testid="reset-done" role="status">
           <h1 className="text-2xl font-bold">Password changed</h1>
           <p className="text-sm text-[var(--ink-soft)] mt-2">All devices were signed out. {done.google_linked ? "You can log in with Google or your new password." : "Log in with your new password."}</p>
-          {done.unconfirmed_before && (
-            <p className="text-sm mt-3" data-testid="reset-check"><b>Please check what's in the account.</b> This email had never been confirmed before, so if you didn't create the account yourself, someone else may have added things to it. You can delete the account in Settings.</p>
-          )}
           <Link to="/login" className="pill-btn btn-primary w-full mt-5 block text-center" data-testid="reset-login">Log in</Link>
         </div>
       ) : (
         <form onSubmit={submit} className="w-full max-w-sm card p-8" data-testid="forgot-form">
           <h1 className="text-2xl font-bold">Reset your password</h1>
           <p className="text-sm text-[var(--ink-soft)] mt-2 mb-5" data-testid="forgot-text">
-            {ticket ? `If ${email} has a NugVio account, we sent it an email. Type the code from it here.` : "We'll email you a code to set a new password."}
+            {ticket ? `If ${email} has a NugVio account, we sent it an email. Type the code from it here. If the email says it was never confirmed, log in with your password and confirm it in Settings first.` : "We'll email you a code to set a new password."}
           </p>
           {!ticket ? (
             <div className="mb-3">

@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { api } from "@/lib/api";
 import { inr, sym } from "@/lib/currency";
+import { postOnce } from "@/lib/postOnce";
+import { useAuth } from "@/lib/auth";
+import { showDate } from "@/lib/dates";
 import { attempt, confirmDelete, useLoad } from "@/lib/useLoad";
 import LoadStatus from "@/components/LoadStatus";
 import { toast } from "sonner";
@@ -11,13 +14,18 @@ const KINDS = ["Bank", "Savings", "Cash", "Other"];
 export default function NetWorth() {
   const page = useLoad("/networth");
   const d = page.data;
+  const { setUser } = useAuth();
+  const [busy, setBusy] = useState(false);
   const load = page.reload;
   const [form, setForm] = useState({ name: "", kind: "Bank", value: "" });
 
   const add = async (e) => {
     e.preventDefault();
     if (!form.name.trim() || form.value === "") { toast.error("Add a name and a value."); return; }
-    if (!await attempt(() => api.post("/assets", { name: form.name, kind: form.kind, value: parseFloat(form.value) }), "Couldn't add this. Please try again.")) return;
+    setBusy(true);
+    const ok = await attempt(() => postOnce("/assets", { name: form.name, kind: form.kind, value: parseFloat(form.value) }), "Couldn't add this. Please try again.");
+    setBusy(false);
+    if (!ok) return;
     setForm({ name: "", kind: "Bank", value: "" });
     toast.success("Asset added");
     load();
@@ -33,6 +41,11 @@ export default function NetWorth() {
     if (await attempt(() => api.patch(`/assets/${a.id}`, { value: n }), "Couldn't update this.")) { toast.success("Updated"); load(); }
   };
 
+  const countSavings = async (inAccounts) => {
+    const user = await attempt(() => api.patch("/me", { goal_savings_in_accounts: inAccounts }), "Couldn't save that. Please try again.");
+    if (user) { setUser(user); load(); }
+  };
+
   const assetsTotal = d?.assets?.total ?? 0;
   const liabTotal = d?.liabilities?.total ?? 0;
   const net = d?.net_worth ?? 0;
@@ -42,14 +55,15 @@ export default function NetWorth() {
     <div className="space-y-6">
       <div>
         <h1 className="text-4xl font-bold">Net Worth</h1>
-        <p className="text-[var(--ink-soft)] mt-1">Assets − Liabilities. The one number that tells the whole story.</p>
+        <p className="text-[var(--ink-soft)] mt-1">What you own minus what you owe, from what you have added here.</p>
       </div>
 
       <LoadStatus {...page} />
 
       {d && <div className="card p-5 md:p-8" data-testid="networth-hero">
         <div className="text-xs uppercase tracking-wider text-[var(--ink-soft)] font-semibold">Your net worth</div>
-        <div className="text-4xl md:text-6xl font-extrabold mt-1 break-words" style={{ color: net >= 0 ? "#16A34A" : "#F43F5E" }} data-testid="networth-value">{inr(net)}</div>
+        <div className="text-4xl md:text-6xl font-extrabold mt-1 break-words" style={{ color: net >= 0 ? "#16A34A" : "#F43F5E" }} data-testid="networth-value">{d.has_data === false ? "–" : inr(net)}</div>
+        {d.has_data === false && <p className="text-sm text-[var(--ink-soft)] mt-1" data-testid="networth-empty">Nothing added yet. Start with your bank balance below.</p>}
         <div className="mt-5 h-4 rounded-full overflow-hidden flex">
           <div className="h-full" style={{ width: `${assetPct}%`, background: "#16A34A" }} />
           <div className="h-full" style={{ width: `${100 - assetPct}%`, background: "#F43F5E" }} />
@@ -68,7 +82,7 @@ export default function NetWorth() {
             <input data-testid="asset-name" aria-label="Asset name" maxLength={200} className="input col-span-12 sm:col-span-5" placeholder="e.g. SBI Savings" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
             <select data-testid="asset-kind" aria-label="Type of asset" className="input col-span-5 sm:col-span-3" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value })}>{KINDS.map((k) => <option key={k}>{k}</option>)}</select>
             <input data-testid="asset-value" aria-label="Value" className="input col-span-5 sm:col-span-3" type="number" min="0" step="0.01" placeholder={sym()} value={form.value} onChange={(e) => setForm({ ...form, value: e.target.value })} />
-            <button data-testid="asset-submit" aria-label="Add asset" className="pill-btn btn-primary !px-2 col-span-2 sm:col-span-1 flex items-center justify-center"><Plus size={16} /></button>
+            <button disabled={busy} data-testid="asset-submit" aria-label="Add asset" className="pill-btn btn-primary !px-2 col-span-2 sm:col-span-1 flex items-center justify-center"><Plus size={16} /></button>
           </form>
 
           <div className="card p-0 overflow-hidden" data-testid="assets-list">
@@ -76,7 +90,7 @@ export default function NetWorth() {
               <div key={a.id} className="flex items-center justify-between p-4 border-b border-[var(--border)]">
                 <div>
                   <div className="font-semibold">{a.name}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">{a.kind} · manual</div>
+                  <div className="text-xs text-[var(--ink-soft)]">{a.kind} · updated {showDate(a.updated_at || a.created_at)}</div>
                 </div>
                 <div className="flex items-center gap-2">
                   <div className="font-bold">{inr(a.value)}</div>
@@ -89,9 +103,15 @@ export default function NetWorth() {
               <div key={a.id} className="flex items-center justify-between p-4 border-b border-[var(--border)] bg-slate-50" data-testid={`asset-auto-${a.id}`}>
                 <div>
                   <div className="font-semibold">{a.name}</div>
-                  <div className="text-xs text-[var(--ink-soft)]">{a.kind} · auto-tracked</div>
+                  <div className="text-xs text-[var(--ink-soft)]">{a.counted === false ? "Already inside your accounts, so not added again" : `${a.kind} · added up for you`}</div>
+                  {a.kind === "Savings" && (
+                    <label className="text-xs flex items-center gap-2 mt-2 cursor-pointer">
+                      <input type="checkbox" data-testid="savings-in-accounts" checked={!!d.goal_savings_in_accounts} onChange={(e) => countSavings(e.target.checked)} />
+                      This money sits in an account I listed above
+                    </label>
+                  )}
                 </div>
-                <div className="font-bold" style={{ color: "#16A34A" }}>{inr(a.value)}</div>
+                <div className={`font-bold ${a.counted === false ? "line-through opacity-60" : ""}`} style={{ color: "#16A34A" }}>{inr(a.value)}</div>
               </div>
             ))}
             {d && (d.assets?.manual ?? []).length === 0 && (d?.assets?.auto ?? []).length === 0 && (
@@ -113,7 +133,7 @@ export default function NetWorth() {
                 <div className="font-bold" style={{ color: "#F43F5E" }}>−{inr(l.value)}</div>
               </div>
             ))}
-            {d && (d.liabilities?.items ?? []).length === 0 && <div className="p-6 text-[var(--ink-soft)]">No liabilities. Beautiful.</div>}
+            {d && (d.liabilities?.items ?? []).length === 0 && <div className="p-6 text-[var(--ink-soft)]">No debts recorded. If you have any, add them on the Debts page.</div>}
           </div>
         </div>
       </div>
