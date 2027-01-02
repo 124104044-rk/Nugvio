@@ -17,6 +17,7 @@ import httpx
 
 SENDER_NAME = "NugVio"
 RETRY_WAITS = (1, 3)      # seconds before the 2nd and 3rd try
+LONGEST_WAIT = 10         # even if the provider asks for more
 
 
 class EmailError(Exception):
@@ -29,6 +30,7 @@ class EmailError(Exception):
 class Provider:
     url = ""
     daily_limit = 0
+    retry_statuses = {429}    # worth another try, besides every 5xx
 
     def __init__(self, api_key: str, sender: str, daily_limit: Optional[int] = None):
         self.api_key, self.sender = api_key, sender
@@ -42,22 +44,26 @@ class Provider:
         """Send one plain-text email, trying again after temporary problems. Raises EmailError."""
         headers, body = self.request(to, subject, text, key)
         for wait in (*RETRY_WAITS, None):
+            asked = ""
             try:
                 async with httpx.AsyncClient() as client:
                     r = await client.post(self.url, headers=headers, json=body, timeout=10.0)
                 if r.status_code < 300:
                     return
-                error = EmailError(f"provider answered {r.status_code}", r.status_code == 429 or r.status_code >= 500)
+                error = EmailError(f"provider answered {r.status_code}", r.status_code in self.retry_statuses or r.status_code >= 500)
+                asked = r.headers.get("retry-after", "")
             except httpx.HTTPError as e:
                 error = EmailError(type(e).__name__, True)
             if wait is None or not error.temporary:
                 raise error
-            await asyncio.sleep(wait)
+            await asyncio.sleep(min(max(wait, int(asked) if asked.isdigit() else 0), LONGEST_WAIT))
 
 
 class Resend(Provider):
     url = "https://api.resend.com/emails"
     daily_limit = 90          # free plan: 100 a day, 3,000 a month
+    # 409: our first try is still being handled. Trying again with the same key can't send it twice.
+    retry_statuses = {409, 429}
 
     def request(self, to, subject, text, key):
         return ({"Authorization": f"Bearer {self.api_key}", "Idempotency-Key": key},

@@ -1,6 +1,7 @@
 """Email codes: sign-up, forgotten password, older accounts, limits, and what attackers could try.
 Email is always fake here. Tests using `store` also run on a real local MongoDB (NUGVIO_TEST_MONGO_URL)."""
 import asyncio
+import json
 import logging
 import re
 import time
@@ -296,8 +297,42 @@ def test_everything_as_before_while_email_is_off(app):  # noqa: F811
     assert app.server.mailer is None and app.get("/auth/options") == {"email": False}
     assert app.get("/auth/me")["can_confirm_email"] is False
     app.register("plain@x.in")
-    app.post("/auth/password/forgot", 503, email="t@x.in")
-    app.post("/account/email/code", 503)
+    for path, body in (("/auth/password/forgot", {"email": "t@x.in"}), ("/auth/code/resend", {"ticket": "x"}), ("/account/email/code", {}),
+                       ("/auth/register/verify", {"ticket": "x", "code": "1"}), ("/account/email/verify", {"ticket": "x", "code": "1"}),
+                       ("/auth/password/reset", {"ticket": "x", "code": "1", "new_password": NEW})):
+        app.post(path, 503, **body)
+    assert app.db(app.server.db.email_codes.count_documents({})) == 0
+
+
+def test_every_sign_in_works_while_email_is_off(app, monkeypatch):  # noqa: F811
+    async def never(*a, **k): raise AssertionError("an email was about to be sent")
+    monkeypatch.setattr(emailer.Provider, "send", never)
+    app.post("/auth/login", 401, email="t@x.in", password="wrong-password")
+    token = app.post("/auth/login", email="t@x.in", password=PW)["token"]
+    google(app, monkeypatch, "g@x.in")                                                 # new with Google, twice
+    assert google_login(app).json()["id"] == google_login(app).json()["id"]
+    google(app, monkeypatch, "t@x.in")                                                 # Google on a password account
+    proof = google_login(app).json()["link_token"]
+    app.post("/auth/google/link", 401, link_token=proof, password="wrong-password")
+    app.post("/auth/google/link", link_token=proof, password=PW)
+    assert google_login(app).json()["id"] == app.uid
+    app.post("/account/password", current_password=PW, new_password=NEW)
+    app.get("/auth/me", 401, h={"Authorization": f"Bearer {token}"})
+    app.post("/auth/login", email="t@x.in", password=NEW)
+
+
+def test_switching_email_off_again_locks_nobody_out(app, box, monkeypatch):  # noqa: F811
+    app.post("/auth/register/verify", ticket=signup(app, "new@x.in"), code=box.code())
+    app.post("/auth/password/reset", ticket=forgot(app), code=box.code(), new_password=NEW)
+    box.wait()
+    box.later(61)
+    waiting, code = signup(app, "late@x.in"), box.code()
+    box.later(-61)                                                    # a login token from the future is refused
+    monkeypatch.setattr(app.server, "mailer", None)
+    for email, pw in (("new@x.in", PW), ("t@x.in", NEW)):
+        app.get("/auth/me", h={"Authorization": "Bearer " + app.post("/auth/login", email=email, password=pw)["token"]})
+    app.post("/auth/register/verify", 503, ticket=waiting, code=code)
+    app.register("late@x.in")                                         # starts again, without a code
 
 
 # ---------- limits ----------
@@ -445,7 +480,7 @@ def send_with(monkeypatch, provider, answers):
         seen.append(request)
         a = answers[min(len(seen), len(answers)) - 1]
         if isinstance(a, Exception): raise a
-        return httpx.Response(a)
+        return a if isinstance(a, httpx.Response) else httpx.Response(a)
     real = httpx.AsyncClient
     monkeypatch.setattr(emailer.httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handle)))
     monkeypatch.setattr(emailer, "RETRY_WAITS", (0, 0))
@@ -469,6 +504,50 @@ def test_provider_refusal_is_not_repeated_and_says_nothing_private(monkeypatch):
     with pytest.raises(emailer.EmailError) as e:
         send_with(monkeypatch, p, [401, 201])
     assert str(e.value) == "provider answered 401"
+
+
+def test_resend_still_working_on_it_is_tried_again_with_the_same_key(monkeypatch):
+    seen = send_with(monkeypatch, emailer.Resend("k", "no-reply@n.in"), [httpx.ReadTimeout("x"), 409, 200])
+    assert len(seen) == 3 and {r.headers["idempotency-key"] for r in seen} == {"key-1"}
+    assert all(r.headers["user-agent"] for r in seen)                 # Resend refuses requests without one
+
+
+def test_wait_asked_for_by_the_provider_is_respected_within_reason(monkeypatch):
+    waits = []
+
+    async def sleep(s): waits.append(s)
+    monkeypatch.setattr(emailer.asyncio, "sleep", sleep)
+    slow = [httpx.Response(429, headers={"Retry-After": x}) for x in ("4", "86400")]
+    send_with(monkeypatch, emailer.Resend("k", "no-reply@n.in"), [*slow, 200])
+    assert waits == [4, emailer.LONGEST_WAIT]
+
+
+def test_signup_and_reset_through_the_real_resend_code(app, monkeypatch):  # noqa: F811
+    """Everything but Resend itself: configuration, our Resend class and the whole flow, against a fake Resend."""
+    inbox, real = [], httpx.AsyncClient
+
+    def resend(request):
+        assert str(request.url) == "https://api.resend.com/emails" and request.headers["authorization"] == "Bearer re_fake"
+        inbox.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "x"})
+    monkeypatch.setattr(emailer.httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(resend)))
+    monkeypatch.setattr(app.server, "mailer", emailer.load_mailer(
+        {"EMAIL_PROVIDER": "resend", "EMAIL_API_KEY": "re_fake", "EMAIL_FROM": "no-reply@n.in"}))
+
+    def latest(n):
+        end = time.time() + 5
+        while len(inbox) < n and time.time() < end:
+            time.sleep(0.005)
+        assert len(inbox) == n
+        return inbox[-1]
+    t = signup(app, "new@x.in")
+    first = latest(1)
+    assert set(first) == {"from", "to", "subject", "text"} and first["from"] == "NugVio <no-reply@n.in>" and first["to"] == ["new@x.in"]
+    app.post("/auth/register/verify", ticket=t, code=code_in(first["text"]))
+    t = forgot(app)
+    app.post("/auth/password/reset", ticket=t, code=code_in(latest(2)["text"]), new_password=NEW)
+    assert latest(3)["subject"] == "Your NugVio password was changed"
+    app.post("/auth/login", email="t@x.in", password=NEW)
 
 
 @pytest.mark.parametrize("env,ok", [

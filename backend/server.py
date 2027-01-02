@@ -3518,6 +3518,7 @@ async def startup():
     await db.recurring.create_index("user_id")
     await _sweep_deletions()
     await _recover_ops()
+    logging.getLogger("uvicorn.error").info("Transactional email: %s", type(mailer).__name__ if mailer else "off")
     if mailer:
         _in_background(_send_leftover_notices())
     await seed_demo()
