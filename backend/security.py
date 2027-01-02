@@ -207,3 +207,67 @@ class SecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+# ------------------ REQUEST LIMITS ------------------
+class RateLimiter:
+    """At most `limit` events per `window` seconds for each key, in this process's memory.
+    A brake on runaway scripts, not an exact quota: see the limits of LoginLimiter above."""
+
+    MAX_KEYS = 20_000
+
+    def __init__(self, limit: int, window: int, clock=time.monotonic):
+        self.limit, self.window, self._clock = limit, window, clock
+        self._hits: dict = {}      # key -> [window start, count]
+
+    def wait(self, key: str) -> int:
+        """Count one event. 0 if it is allowed, else the seconds until the next window."""
+        now = self._clock()
+        start, count = self._hits.get(key, (now, 0))
+        if now - start >= self.window:
+            start, count = now, 0
+        if count >= self.limit:
+            return int(self.window - (now - start)) + 1
+        if key not in self._hits and len(self._hits) >= self.MAX_KEYS:
+            self._hits = {k: v for k, v in self._hits.items() if now - v[0] < self.window}
+            while len(self._hits) >= self.MAX_KEYS:
+                self._hits.pop(next(iter(self._hits)))
+        self._hits[key] = (start, count + 1)
+        return 0
+
+
+class BodyLimitMiddleware:
+    """Refuse oversized requests (413) before they are parsed. The largest real one, 100 imported
+    transactions, is under 60 KB."""
+
+    MAX_BYTES = 256 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
+            return await self.app(scope, receive, send)
+        declared = dict(scope["headers"]).get(b"content-length", b"0")
+        if declared.isdigit() and int(declared) > self.MAX_BYTES:
+            return await self._refuse(send)
+        # The size can also be left out (chunked sending), so count what really arrives.
+        messages, size = [], 0
+        while True:
+            message = await receive()
+            messages.append(message)
+            size += len(message.get("body", b""))
+            if size > self.MAX_BYTES:
+                return await self._refuse(send)
+            if message["type"] != "http.request" or not message.get("more_body"):
+                break
+
+        async def replay():
+            return messages.pop(0) if messages else await receive()
+
+        await self.app(scope, replay, send)
+
+    @staticmethod
+    async def _refuse(send):
+        await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": b'{"detail":"That is too much data for one request."}'})

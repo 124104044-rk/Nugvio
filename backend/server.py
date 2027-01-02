@@ -12,15 +12,17 @@ import time
 import uuid
 import asyncio
 import email.utils
+import hashlib
 import logging
 import bcrypt
 import jwt as pyjwt
 import httpx
 
 from typing import Annotated, List, Optional, Literal
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone, timedelta
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, Query
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Header, Request, Response, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
@@ -35,20 +37,29 @@ from finance import (IST, match_emis, rupees, categorize as rule_categorize, che
 from email_codes import CodeError, EXPIRED, EmailCodes, TooMany, create_indexes as create_email_indexes
 from emailer import EmailError, load_mailer, message as email_message
 from txn_import import MAX_MESSAGES, MAX_TEXT, parse_messages
-from security import (LOGIN_PASSWORD_MAX, PASSWORD_MIN, LoginLimiter, SecurityHeadersMiddleware,
-                      check_new_password, client_ip, password_bytes)
+from security import (LOGIN_PASSWORD_MAX, PASSWORD_MIN, BodyLimitMiddleware, LoginLimiter, RateLimiter,
+                      SecurityHeadersMiddleware, check_new_password, client_ip, password_bytes)
 
 # ------------------ CONFIG ------------------
 JWT_SECRET = os.environ["JWT_SECRET"]
 JWT_ALGO = "HS256"
 ACCESS_TTL_MIN = 60 * 24 * 7  # 7 days for demo comfort
-EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
 
 mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
-app = FastAPI(title="Nugvio API")
+@asynccontextmanager
+async def lifespan(_app):
+    """What happens when the server starts (up to `yield`) and stops (after it)."""
+    await startup()
+    yield
+    await shutdown()
+
+# The interactive API pages (/docs) describe every route, so they are off unless asked for.
+_docs = os.environ.get("ENABLE_API_DOCS", "").strip() == "1"
+app = FastAPI(title="Nugvio API", lifespan=lifespan, docs_url="/docs" if _docs else None,
+              redoc_url=None, openapi_url="/openapi.json" if _docs else None)
 api = APIRouter(prefix="/api")
 
 
@@ -146,7 +157,7 @@ async def load_transactions(uid: str, since: date, income: bool = False) -> list
     if not income:
         query["type"] = {"$ne": "income"}
     rows = []
-    async for e in db.expenses.find(query, {"_id": 0}):
+    async for e in db.expenses.find(query, PUBLIC):
         day = local_day(e.get("date"))
         if day and day >= since:
             rows.append({**e, "day": day})
@@ -187,6 +198,8 @@ def make_token(user_id: str, email: str, session_version: int = 0) -> str:
 
 # Internal fields that never leave the server with a user record.
 USER_FIELDS = {"_id": 0, "password_hash": 0, "ops": 0, "done_ops": 0, "sessions_after": 0, "notice": 0}
+# Internal fields that never leave the server with a goal, debt, transaction...
+PUBLIC = {"_id": 0, "ops": 0, "applied": 0, "request_id": 0, "request_hash": 0}
 # An account whose owner has confirmed deletion no longer exists for anyone, even while its records
 # are still being removed (see "ACCOUNT DELETION").
 LIVE = {"deleting": {"$exists": False}}
@@ -297,10 +310,18 @@ async def _authenticate(request: Request) -> dict:
         raise HTTPException(401, detail)
     return users[0]
 
+# Far above normal use (a page makes about 10 requests), low enough to stop a runaway script.
+request_limiter = RateLimiter(limit=300, window=60)
+# New accounts from one address. High, because a college or office can share one address.
+register_limiter = RateLimiter(limit=60, window=3600)
+
 async def get_current_user(request: Request):
     """Every signed-in route depends on this. The part after `yield` runs when the route has finished:
     if the account was deleted meanwhile, anything this request saved is removed again."""
     user = await _authenticate(request)
+    wait = request_limiter.wait(user["id"])
+    if wait:
+        raise HTTPException(429, "That's a lot of requests. Please wait a moment and try again.", headers={"Retry-After": str(wait)})
     try:
         yield user
     finally:
@@ -371,6 +392,8 @@ class MeUpdate(BaseModel):
         # Flexible dict kept as-is; only NaN/Infinity anywhere inside it is rejected.
         if v is not None and _has_non_finite(v):
             raise ValueError("notif_prefs must not contain NaN or Infinity")
+        if v is not None and len(json.dumps(v, default=str)) > 2000:
+            raise ValueError("notif_prefs is too large")
         return v
 
 class BudgetIn(FiniteModel):
@@ -381,8 +404,18 @@ class GoalIn(FiniteModel):
     title: Name
     target_amount: float = Field(gt=0, le=MAX_RUPEES)
     target_date: IsoDate
-    icon: Optional[str] = "target"
+    icon: Optional[str] = Field(default="target", max_length=30)
     saved_amount: Optional[float] = Field(default=0.0, ge=0, le=MAX_RUPEES)
+
+    priority: Literal["high", "normal", "low"] = "normal"
+    emergency: bool = False          # True: this goal IS the emergency fund
+
+class GoalUpdate(FiniteModel):
+    title: Optional[Name] = None
+    target_amount: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
+    target_date: Optional[IsoDate] = None
+    priority: Optional[Literal["high", "normal", "low"]] = None
+    emergency: Optional[bool] = None
 
 class GoalContribute(FiniteModel):
     amount: float = Field(gt=0, le=MAX_RUPEES)
@@ -392,6 +425,12 @@ class DebtIn(FiniteModel):
     balance: float = Field(gt=0, le=MAX_RUPEES)
     apr: float = Field(ge=0, le=MAX_APR_PCT)  # annual %
     min_payment: float = Field(gt=0, le=MAX_RUPEES)
+
+class DebtUpdate(FiniteModel):
+    name: Optional[Name] = None
+    balance: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)
+    apr: Optional[float] = Field(default=None, ge=0, le=MAX_APR_PCT)
+    min_payment: Optional[float] = Field(default=None, gt=0, le=MAX_RUPEES)
 
 COACH_MAX_CHARS = 1000                          # keep in step with frontend/src/pages/Coach.jsx
 COACH_SESSION_PATTERN = r"^[A-Za-z0-9_-]{1,100}$"
@@ -413,7 +452,7 @@ class CoachMsgIn(BaseModel):
     request_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
 
 class LessonCompleteIn(BaseModel):
-    lesson_id: str
+    lesson_id: str = Field(max_length=40)
     score: int = Field(ge=0, le=100)
 
 class TaxIn(FiniteModel):
@@ -490,7 +529,7 @@ class AssetUpdate(FiniteModel):
 
 class GoalAutopilotIn(FiniteModel):
     monthly_commit: Optional[float] = Field(default=None, ge=0, le=MAX_RUPEES)
-    linked_sip_id: Optional[str] = None
+    linked_sip_id: Optional[str] = Field(default=None, max_length=64)
 
 # ------------------ AUTH ------------------
 async def _find_by_email(email: str) -> Optional[dict]:
@@ -524,6 +563,9 @@ async def register(body: RegisterIn, request: Request, response: Response):
     email = body.email.lower().strip()
     if mailer:
         return await _start_signup(email, body, request)
+    wait = register_limiter.wait(_request_ip(request))
+    if wait:
+        raise _code_problem(TooMany(wait))
     if await _find_by_email(email):
         raise HTTPException(400, "Email already registered")
     try:
@@ -696,6 +738,9 @@ def _is_verified(user: dict) -> bool:
     """The owner of this email has been confirmed: by a code, or by Google."""
     return bool(user.get("email_verified_at") or user.get("google_linked_at") or user.get("auth_provider") == "google")
 
+# The same rule as a database filter.
+VERIFIED = {"$or": [{"email_verified_at": {"$exists": True}}, {"google_linked_at": {"$exists": True}}, {"auth_provider": "google"}]}
+
 def _need_mailer() -> None:
     if not mailer:
         raise HTTPException(503, "Email isn't switched on for NugVio yet, so codes can't be sent.")
@@ -780,7 +825,7 @@ async def _start_signup(email: str, body: RegisterIn, request: Request) -> JSONR
     password_hash = await asyncio.to_thread(hash_pw, body.password)      # always, so the time is the same
     taken = await _find_by_email(email)
     signup = None if taken else {"name": body.name.strip(), "password_hash": password_hash}
-    kind = "signup" if not taken else None if is_demo(taken) else "exists"
+    kind = "signup" if not taken else None if is_demo(taken) else "exists" if _is_verified(taken) else "unconfirmed"
     return JSONResponse(status_code=202, content={"verify": True, **await _send_code("signup", email, kind, signup=signup)})
 
 @api.post("/auth/register/verify")
@@ -814,6 +859,12 @@ async def forgot_password(body: ForgotIn, request: Request):
         return await _send_code("reset", email, None, user_id=None)
     if not u.get("password_hash"):
         return await _send_code("reset", email, "google", user_id=None)
+    # Nobody ever showed that this account's owner can read this mailbox: the address may have been
+    # mistyped, or belong to someone else. A code sent there would hand one person's finances to another.
+    # So the email only explains what to do: log in with the password and confirm the email in Settings.
+    # See "Older accounts" in docs/SECURITY.md.
+    if not _is_verified(u):
+        return await _send_code("reset", email, "unconfirmed", user_id=None)
     return await _send_code("reset", email, "reset", user_id=u["id"], version=u.get("session_version", 0))
 
 class ResetIn(CodeIn):
@@ -828,8 +879,8 @@ class ResetIn(CodeIn):
 
 @api.post("/auth/password/reset")
 async def reset_password(body: ResetIn, request: Request):
-    """Set a new password with a code. One database step changes the password, marks the email as
-    confirmed and ends every session and every other reset code (they carry the old session_version)."""
+    """Set a new password with a code. Only for accounts whose email was confirmed before. One database
+    step changes the password and ends every session and every other reset code (they carry the old session_version)."""
     _need_mailer()
     row = await _checked_code("reset", body.ticket, body.code, request)
     new_hash = await asyncio.to_thread(hash_pw, body.new_password)
@@ -841,9 +892,9 @@ async def reset_password(body: ResetIn, request: Request):
     link = bool(proof and proof["uid"] == row["user_id"])
     now = now_iso()
     before = await db.users.find_one_and_update(
-        {"id": row["user_id"], "email": row["email"], **LIVE, "password_hash": {"$exists": True},
+        {"id": row["user_id"], "email": row["email"], **LIVE, **VERIFIED, "password_hash": {"$exists": True},
          "session_version": row["version"] or {"$in": [0, None]}},
-        {"$set": {"password_hash": new_hash, "email_verified_at": now, "sessions_after": now, "notice": "reset_done",
+        {"$set": {"password_hash": new_hash, "sessions_after": now, "notice": "reset_done",
                   **({"google_linked_at": now} if link else {})},
          "$inc": {"session_version": 1}})
     if not before:
@@ -855,9 +906,7 @@ async def reset_password(body: ResetIn, request: Request):
         logging.warning("Password reset: clean-up skipped (%s)", type(e).__name__)
     login_limiter.unlock(row["email"], _request_ip(request))
     _in_background(_send_notice(row["user_id"]))
-    # unconfirmed_before: someone else may have created this account with the owner's address.
-    return {"ok": True, "google_linked": link or bool(before.get("google_linked_at")),
-            "unconfirmed_before": not _is_verified(before)}
+    return {"ok": True, "google_linked": link or bool(before.get("google_linked_at"))}
 
 async def _send_notice(uid: str) -> None:
     """Send the security email noted on the user. The note is removed only after it was accepted, so
@@ -1035,7 +1084,7 @@ async def export_account(user: dict = Depends(get_current_user)):
     data = {}
     for name in await _user_data_collections():
         if name not in NOT_EXPORTED:
-            data[name] = await db[name].find({"user_id": user["id"]}, {"_id": 0, "user_id": 0, "ops": 0}).to_list(None)
+            data[name] = await db[name].find({"user_id": user["id"]}, {**PUBLIC, "user_id": 0}).to_list(None)
             if name not in USER_COLLECTIONS:     # an old collection: it may hold types JSON doesn't have
                 data[name] = json.loads(json.dumps(data[name], default=str))
     profile = {k: v for k, v in user.items() if k not in ("password_hash", "session_version")}
@@ -1079,6 +1128,40 @@ async def setup_status(user: dict = Depends(get_current_user)):
     ]
     return {"steps": steps, "done": sum(x["done"] for x in steps), "total": len(steps)}
 
+# ------------------ ONE REQUEST, ONE CHANGE ------------------
+# The phone sends "add ₹500", the server saves it, and the answer gets lost on the way back. The app
+# can't tell that apart from "never arrived", so the person taps again. To make that harmless, the app
+# sends the same random "Idempotency-Key" header with every try of one action (frontend/src/lib/postOnce.js).
+# The key is saved together with the change, in the same database step, so there is no moment when one
+# exists without the other. A key counts only for its own user and its own kind of action.
+RetryKey = Annotated[Optional[str], Header(alias="Idempotency-Key", pattern=r"^[A-Za-z0-9_-]{8,64}$")]
+# The most records a person can have. The pages and calculations read up to this many.
+LIMITS = {"goals": 50, "debts": 50, "recurring": 100, "holdings": 100, "sips": 50, "assets": 100}
+REUSED_KEY = HTTPException(409, "This request id was already used for something else. Please refresh and try again.")
+
+def _fingerprint(body: BaseModel) -> str:
+    return hashlib.sha256(json.dumps(body.model_dump(), sort_keys=True).encode()).hexdigest()[:24]
+
+async def _create_once(name: str, user: dict, key: Optional[str], body: BaseModel, doc: dict) -> dict:
+    """Insert a new record, or return the one an earlier try with the same key already made."""
+    coll, mine = db[name], {"user_id": user["id"], "request_id": key}
+    saved = await coll.find_one(mine) if key else None
+    if not saved:
+        if name in LIMITS and await coll.count_documents({"user_id": user["id"]}) >= LIMITS[name]:
+            raise HTTPException(400, f"You've reached the limit of {LIMITS[name]}. Delete one you don't need first.")
+        doc = {"id": new_id(), **doc, "created_at": now_iso()}
+        if not key:
+            await coll.insert_one({**doc, "user_id": user["id"]})
+            return {"user_id": user["id"], **doc}
+        try:
+            await coll.update_one(mine, {"$setOnInsert": {**doc, "request_hash": _fingerprint(body)}}, upsert=True)
+        except DuplicateKeyError:
+            pass        # the same request arrived twice at once: the other one saved it
+        saved = await coll.find_one(mine)
+    if saved["request_hash"] != _fingerprint(body):
+        raise REUSED_KEY
+    return {k: v for k, v in saved.items() if k not in PUBLIC}
+
 # ------------------ EXPENSES ------------------
 async def ai_categorize(desc: str) -> str:
     return rule_categorize(desc) or "Other"
@@ -1093,30 +1176,21 @@ async def categorize(body: CategorizeIn, user: dict = Depends(get_current_user))
     return {"category": cat}
 
 @api.post("/expenses")
-async def add_expense(body: ExpenseIn, user: dict = Depends(get_current_user)):
+async def add_expense(body: ExpenseIn, user: dict = Depends(get_current_user), key: RetryKey = None):
     if body.type == "income":
         cat = body.category or "Income"
     else:
         cat = body.category or await ai_categorize(body.description)
-    doc = {
-        "id": new_id(),
-        "user_id": user["id"],
-        "description": body.description,
-        "amount": float(body.amount),
-        "category": cat,
-        "type": body.type,
-        "date": body.date or now_local_iso(),
-        "created_at": now_iso(),
-    }
-    await db.expenses.insert_one(doc)
-    doc.pop("_id", None)
-    return doc
+    return await _create_once("expenses", user, key, body, {
+        "description": body.description, "amount": float(body.amount), "category": cat, "type": body.type,
+        "date": body.date or now_local_iso()})
 
 @api.get("/expenses")
 async def list_expenses(user: dict = Depends(get_current_user), limit: int = Query(200, ge=1, le=2000),
-                        q: Optional[str] = None, type: Optional[str] = None,
-                        category: Optional[str] = None,
-                        date_from: Optional[str] = None, date_to: Optional[str] = None):
+                        skip: int = Query(0, ge=0, le=1_000_000),
+                        q: Optional[str] = Query(None, max_length=200), type: Optional[str] = Query(None, max_length=20),
+                        category: Optional[str] = Query(None, max_length=40),
+                        date_from: Optional[str] = Query(None, max_length=40), date_to: Optional[str] = Query(None, max_length=40)):
     query = {"user_id": user["id"]}
     if q:
         query["description"] = {"$regex": re.escape(q), "$options": "i"}
@@ -1133,7 +1207,7 @@ async def list_expenses(user: dict = Depends(get_current_user), limit: int = Que
         if date_to:
             dr["$lte"] = date_to + "\uffff"
         query["date"] = dr
-    rows = await db.expenses.find(query, {"_id": 0}).sort("date", -1).to_list(limit)
+    rows = await db.expenses.find(query, PUBLIC).sort([("date", -1), ("id", 1)]).skip(skip).limit(limit).to_list(limit)
     return rows
 
 @api.patch("/expenses/{eid}")
@@ -1146,7 +1220,7 @@ async def update_expense(eid: str, body: ExpenseUpdate, user: dict = Depends(get
         updates["category"] = rule_categorize(updates.get("description") or e.get("description") or "") or "Other"
     if updates:
         await db.expenses.update_one({"id": eid, "user_id": user["id"]}, {"$set": updates})
-    doc = await db.expenses.find_one({"id": eid, "user_id": user["id"]}, {"_id": 0})
+    doc = await db.expenses.find_one({"id": eid, "user_id": user["id"]}, PUBLIC)
     return doc
 
 @api.delete("/expenses/{eid}")
@@ -1240,9 +1314,32 @@ async def del_budget(category: str, user: dict = Depends(get_current_user)):
 # ("op") inside the same record, in the same step. The rest follow from the note, and the note is
 # removed when they are done. A note left behind is finished later. Each step can be repeated without
 # counting twice, because it is tied to the note's id.
-def _op(user_id: str, points: int, event: Optional[dict] = None, record: Optional[tuple] = None) -> dict:
+#
+# The note's id is also what makes a retry harmless. It is worked out from the retry key, so a second try
+# gets the same id. "applied" keeps the newest ids inside the goal or debt itself, added in the same step as
+# the money, and the contribution or payment record keeps it for good.
+def _op_id(user: dict, action: str, target: str, key: Optional[str]) -> str:
+    return hashlib.sha256("|".join((user["id"], action, target, key)).encode()).hexdigest()[:32] if key else new_id()
+
+def _applied(oid: str) -> dict:
+    return {"$each": [oid], "$slice": -100}
+
+async def _done_before(coll: str, owner: dict, records: str, oid: str, amount: float) -> Optional[dict]:
+    """The record of an action that already happened, or None. Finishes its follow-up steps if needed."""
+    row = await db[coll].find_one({**owner, "applied": oid}, {"ops": 1})
+    for op in (row or {}).get("ops") or []:
+        if op["id"] == oid:
+            await _finish_op(coll, owner, op)
+    done = await db[records].find_one({"_id": oid})
+    if row and not done:
+        raise HTTPException(503, "Your last try was saved, but we can't show it yet. Please refresh in a moment.")
+    if done and done.get("requested", done["amount"]) != amount:
+        raise REUSED_KEY
+    return done
+
+def _op(user_id: str, points: int, event: Optional[dict] = None, record: Optional[tuple] = None, oid: Optional[str] = None) -> dict:
     """points: still to be added. event: a line for the points history. record: (collection, document)."""
-    oid = new_id()
+    oid = oid or new_id()
     base = {"id": oid, "user_id": user_id, "at": now_iso()}
     return {"id": oid, "user_id": user_id, "points": points, "event": {**base, **event} if event else None,
             "record": {"collection": record[0], "doc": {**base, **record[1]}} if record else None}
@@ -1276,40 +1373,50 @@ async def _recover_ops(uid: Optional[str] = None) -> None:
 @api.get("/goals")
 async def list_goals(user: dict = Depends(get_current_user)):
     await _recover_ops(user["id"])
-    return await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(100)
+    return await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(100)
 
 @api.post("/goals")
-async def add_goal(body: GoalIn, user: dict = Depends(get_current_user)):
-    doc = {
-        "id": new_id(),
-        "user_id": user["id"],
-        "title": body.title,
-        "target_amount": float(body.target_amount),
-        "saved_amount": float(body.saved_amount or 0),
-        "target_date": body.target_date,
-        "icon": body.icon or "target",
-        "created_at": now_iso(),
-    }
-    await db.goals.insert_one(doc)
-    doc.pop("_id", None)
-    return doc
+async def add_goal(body: GoalIn, user: dict = Depends(get_current_user), key: RetryKey = None):
+    return await _create_once("goals", user, key, body, {
+        "title": body.title, "target_amount": float(body.target_amount), "saved_amount": float(body.saved_amount or 0),
+        "target_date": body.target_date, "icon": body.icon or "target", "priority": body.priority,
+        "emergency": body.emergency})
+
+@api.patch("/goals/{gid}")
+async def update_goal(gid: str, body: GoalUpdate, user: dict = Depends(get_current_user)):
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if updates and not (await db.goals.update_one({"id": gid, "user_id": user["id"]}, {"$set": updates})).matched_count:
+        raise HTTPException(404, "Goal not found")
+    return {"ok": True}
 
 @api.post("/goals/{gid}/contribute")
-async def contribute(gid: str, body: GoalContribute, user: dict = Depends(get_current_user)):
-    g = await db.goals.find_one({"id": gid, "user_id": user["id"]})
+async def contribute(gid: str, body: GoalContribute, user: dict = Depends(get_current_user), key: RetryKey = None):
+    owner = {"id": gid, "user_id": user["id"]}
+    g = await db.goals.find_one(owner)
     if not g:
         raise HTTPException(404, "Goal not found")
+    oid = _op_id(user, "contribute", gid, key)
+    async def replay() -> Optional[dict]:
+        if not await _done_before("goals", owner, "contributions", oid, body.amount):
+            return None
+        now = await db.goals.find_one(owner) or g
+        return {"saved_amount": round(now["saved_amount"], 2), "earned_points": int(body.amount // 100), "replayed": True}
+    if key and (done := await replay()):
+        return done
     pts = int(body.amount // 100)      # reward NugPoints for saving
     op = _op(user["id"], pts,
              {"kind": "goal_contribution", "points": pts, "note": f"Contributed {rupees(body.amount)} to {g['title']}"} if pts else None,
-             ("contributions", {"goal_id": gid, "goal_title": g["title"], "amount": body.amount}))
+             ("contributions", {"goal_id": gid, "goal_title": g["title"], "amount": body.amount}), oid=oid)
     # $inc adds inside the database, so two contributions at once are both kept.
-    g = await db.goals.find_one_and_update({"id": gid, "user_id": user["id"]},
-                                           {"$inc": {"saved_amount": body.amount}, "$push": {"ops": op}},
-                                           return_document=ReturnDocument.AFTER)
-    if not g:
+    new = await db.goals.find_one_and_update({**owner, "applied": {"$ne": oid}},
+                                             {"$inc": {"saved_amount": body.amount}, "$push": {"ops": op, "applied": _applied(oid)}},
+                                             return_document=ReturnDocument.AFTER)
+    if not new:        # deleted meanwhile, or the same request arrived twice at once
+        if done := await replay():
+            return done
         raise HTTPException(404, "Goal not found")
-    await _finish_op("goals", {"id": gid, "user_id": user["id"]}, op)
+    g = new
+    await _finish_op("goals", owner, op)
     return {"saved_amount": round(g["saved_amount"], 2), "earned_points": pts}
 
 @api.delete("/goals/{gid}")
@@ -1322,14 +1429,19 @@ async def del_goal(gid: str, user: dict = Depends(get_current_user)):
 @api.get("/debts")
 async def list_debts(user: dict = Depends(get_current_user)):
     await _recover_ops(user["id"])
-    return await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    return await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
 
 @api.post("/debts")
-async def add_debt(body: DebtIn, user: dict = Depends(get_current_user)):
-    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "created_at": now_iso()}
-    await db.debts.insert_one(doc)
-    doc.pop("_id", None)
-    return doc
+async def add_debt(body: DebtIn, user: dict = Depends(get_current_user), key: RetryKey = None):
+    return await _create_once("debts", user, key, body, body.model_dump())
+
+@api.patch("/debts/{did}")
+async def update_debt(did: str, body: DebtUpdate, user: dict = Depends(get_current_user)):
+    """Correct a debt, for example to the balance on the newest statement."""
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if updates and not (await db.debts.update_one({"id": did, "user_id": user["id"]}, {"$set": updates})).matched_count:
+        raise HTTPException(404, "Debt not found")
+    return {"ok": True}
 
 @api.delete("/debts/{did}")
 async def del_debt(did: str, user: dict = Depends(get_current_user)):
@@ -1340,20 +1452,31 @@ async def del_debt(did: str, user: dict = Depends(get_current_user)):
 @api.get("/debts/strategy")
 async def debt_strategy(user: dict = Depends(get_current_user), method: str = "avalanche",
                         extra_payment: float = Query(0.0, ge=0, le=MAX_RUPEES)):
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     return _simulate_debts(debts, method, extra_payment)
 
 class DebtPayIn(FiniteModel):
     amount: float = Field(gt=0, le=MAX_RUPEES)
 
 @api.post("/debts/{did}/pay")
-async def pay_debt(did: str, body: DebtPayIn, user: dict = Depends(get_current_user)):
-    d = await db.debts.find_one({"id": did, "user_id": user["id"]}, {"_id": 0, "ops": 0})
+async def pay_debt(did: str, body: DebtPayIn, user: dict = Depends(get_current_user), key: RetryKey = None):
+    owner = {"id": did, "user_id": user["id"]}
+    d = await db.debts.find_one(owner, PUBLIC)
     if not d:
         raise HTTPException(404, "Debt not found")
+    oid = _op_id(user, "pay", did, key)
+    async def replay() -> Optional[dict]:
+        done = await _done_before("debts", owner, "debt_payments", oid, body.amount)
+        if not done:
+            return None
+        bal = (await db.debts.find_one(owner) or d)["balance"]
+        return {"paid": done["amount"], "new_balance": bal, "paid_off": bal <= 0, "months_saved": done["months_saved"],
+                "interest_saved": done["interest_saved"], "earned_points": int(done["amount"] // 100), "replayed": True}
+    if key and (done := await replay()):
+        return done
     if d["balance"] <= 0:
         raise HTTPException(400, "This debt is already paid off")
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     before = _simulate_debts(debts)
     pay = round(min(body.amount, d["balance"]), 2)
     new_bal = round(d["balance"] - pay, 2)
@@ -1365,14 +1488,16 @@ async def pay_debt(did: str, body: DebtPayIn, user: dict = Depends(get_current_u
     pts = int(pay // 100)
     op = _op(user["id"], pts,
              {"kind": "debt_payment", "points": pts, "note": f"Paid {rupees(pay)} extra on {d['name']}"} if pts else None,
-             ("debt_payments", {"debt_id": did, "debt_name": d["name"], "amount": pay,
-                                "interest_saved": interest_saved, "months_saved": months_saved}))
+             ("debt_payments", {"debt_id": did, "debt_name": d["name"], "amount": pay, "requested": body.amount,
+                                "interest_saved": interest_saved, "months_saved": months_saved}), oid=oid)
     # Only if the balance is still what we read: a double-tap can't be applied to a stale balance.
-    done = await db.debts.update_one({"id": did, "user_id": user["id"], "balance": d["balance"]},
-                                     {"$set": {"balance": new_bal}, "$push": {"ops": op}})
-    if not done.matched_count:
+    saved = await db.debts.update_one({**owner, "balance": d["balance"], "applied": {"$ne": oid}},
+                                      {"$set": {"balance": new_bal}, "$push": {"ops": op, "applied": _applied(oid)}})
+    if not saved.matched_count:
+        if key and (done := await replay()):       # the same request arrived twice at once
+            return done
         raise HTTPException(409, "This debt was just updated. Please check the new balance and try again.")
-    await _finish_op("debts", {"id": did, "user_id": user["id"]}, op)
+    await _finish_op("debts", owner, op)
     return {
         "paid": pay, "new_balance": new_bal, "paid_off": new_bal <= 0,
         "months_saved": months_saved, "interest_saved": interest_saved, "earned_points": pts,
@@ -1409,9 +1534,9 @@ SCORE_ACTIONS = {
 async def _health_data(user: dict):
     ym, _ = month_keys()
     exps = await load_transactions(user["id"], month_start())
-    sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    sips = await db.sips.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
 
     month_spend = sum(e["amount"] for e in exps if month_of(e) == ym)
@@ -1507,8 +1632,8 @@ async def nudges(user: dict = Depends(get_current_user)):
     ym, _ = month_keys()
     exps = await load_transactions(user["id"], month_start())
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     out = []
     # budget breaches
     for b in budgets:
@@ -1626,7 +1751,7 @@ async def _post_cycle(r: dict, due: str, when: str) -> tuple:
     new_due = _advance_date(r, due)
     moved = await db.recurring.update_one({"id": r["id"], "user_id": r["user_id"], "next_due": due},
                                           {"$set": {"next_due": new_due, "last_posted": now_iso()}})
-    return await db.expenses.find_one(mine, {"_id": 0}), created, new_due if moved.modified_count else None
+    return await db.expenses.find_one(mine, PUBLIC), created, new_due if moved.modified_count else None
 
 async def _check_debt(debt_id: Optional[str], user: dict) -> None:
     if debt_id and not await db.debts.find_one({"id": debt_id, "user_id": user["id"]}, {"_id": 1}):
@@ -1634,7 +1759,7 @@ async def _check_debt(debt_id: Optional[str], user: dict) -> None:
 
 @api.get("/recurring")
 async def list_recurring(user: dict = Depends(get_current_user)):
-    rows = await db.recurring.find({"user_id": user["id"]}, {"_id": 0}).sort("next_due", 1).to_list(100)
+    rows = await db.recurring.find({"user_id": user["id"]}, PUBLIC).sort("next_due", 1).to_list(100)
     today = today_ist().isoformat()
     for r in rows:
         r["is_due"] = r["active"] and r["next_due"] <= today
@@ -1651,11 +1776,9 @@ async def list_recurring(user: dict = Depends(get_current_user)):
     return {"items": rows, "monthly_committed": round(monthly_total, 2)}
 
 @api.post("/recurring")
-async def add_recurring(body: RecurringIn, user: dict = Depends(get_current_user)):
+async def add_recurring(body: RecurringIn, user: dict = Depends(get_current_user), key: RetryKey = None):
     await _check_debt(body.debt_id, user)
-    doc = {
-        "id": new_id(),
-        "user_id": user["id"],
+    return await _create_once("recurring", user, key, body, {
         "name": body.name,
         "amount": float(body.amount),
         "category": body.category,
@@ -1664,12 +1787,8 @@ async def add_recurring(body: RecurringIn, user: dict = Depends(get_current_user
         "next_due": body.next_due,
         "due_day": local_day(body.next_due).day,   # so "31st" survives short months
         "active": body.active,
-        "created_at": now_iso(),
         **({"debt_id": body.debt_id} if body.debt_id else {}),
-    }
-    await db.recurring.insert_one(doc)
-    doc.pop("_id", None)
-    return doc
+    })
 
 @api.patch("/recurring/{rid}")
 async def update_recurring(rid: str, body: RecurringUpdate, user: dict = Depends(get_current_user)):
@@ -1690,13 +1809,13 @@ async def del_recurring(rid: str, user: dict = Depends(get_current_user)):
 @api.post("/recurring/{rid}/post")
 async def post_recurring(rid: str, body: Optional[RecurringPostIn] = None, user: dict = Depends(get_current_user)):
     """Add the current cycle to transactions and move next_due on."""
-    r = await db.recurring.find_one({"id": rid, "user_id": user["id"]}, {"_id": 0})
+    r = await db.recurring.find_one({"id": rid, "user_id": user["id"]}, PUBLIC)
     if not r:
         raise HTTPException(404, "Recurring not found")
     due = body.due if body and body.due else r["next_due"]
     if due[:10] != r["next_due"][:10]:
         # The item has moved on since. If this cycle was posted (a retry, a second tap), say so.
-        old = await db.expenses.find_one({"user_id": user["id"], "cycle_key": f"{rid}:{due[:10]}"}, {"_id": 0})
+        old = await db.expenses.find_one({"user_id": user["id"], "cycle_key": f"{rid}:{due[:10]}"}, PUBLIC)
         if not old:
             raise HTTPException(409, "This item has changed. Refresh to see its current due date.")
         return {"expense": old, "next_due": r["next_due"], "already_posted": True}
@@ -1707,7 +1826,7 @@ async def post_recurring(rid: str, body: Optional[RecurringPostIn] = None, user:
 async def run_due(user: dict = Depends(get_current_user)):
     """Post all due recurring transactions in one shot. If it stops halfway, running it again continues."""
     today = today_ist().isoformat()
-    due = await db.recurring.find({"user_id": user["id"], "active": True, "next_due": {"$lte": today}}, {"_id": 0}).to_list(100)
+    due = await db.recurring.find({"user_id": user["id"], "active": True, "next_due": {"$lte": today}}, PUBLIC).to_list(100)
     posted = 0
     for r in due:
         # roll forward until next_due > today (handles missed cycles)
@@ -1720,8 +1839,8 @@ async def run_due(user: dict = Depends(get_current_user)):
 # ------------------ INVESTMENTS ------------------
 @api.get("/investments/summary")
 async def invest_summary(user: dict = Depends(get_current_user)):
-    holdings = await db.holdings.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
-    sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
+    holdings = await db.holdings.find({"user_id": user["id"]}, PUBLIC).to_list(100)
+    sips = await db.sips.find({"user_id": user["id"]}, PUBLIC).to_list(100)
     invested = sum(h["units"] * h["avg_price"] for h in holdings)
     current = sum(h["units"] * h["current_price"] for h in holdings)
     gain = current - invested
@@ -1760,7 +1879,7 @@ async def invest_summary(user: dict = Depends(get_current_user)):
 
 @api.get("/investments/holdings")
 async def list_holdings(user: dict = Depends(get_current_user)):
-    rows = await db.holdings.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
+    rows = await db.holdings.find({"user_id": user["id"]}, PUBLIC).to_list(100)
     for h in rows:
         h["invested"] = round(h["units"] * h["avg_price"], 2)
         h["current"] = round(h["units"] * h["current_price"], 2)
@@ -1770,11 +1889,8 @@ async def list_holdings(user: dict = Depends(get_current_user)):
     return rows
 
 @api.post("/investments/holdings")
-async def add_holding(body: HoldingIn, user: dict = Depends(get_current_user)):
-    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "created_at": now_iso()}
-    await db.holdings.insert_one(doc)
-    doc.pop("_id", None)
-    return doc
+async def add_holding(body: HoldingIn, user: dict = Depends(get_current_user), key: RetryKey = None):
+    return await _create_once("holdings", user, key, body, {**body.model_dump()})
 
 @api.patch("/investments/holdings/{hid}")
 async def update_holding(hid: str, body: HoldingUpdate, user: dict = Depends(get_current_user)):
@@ -1790,7 +1906,7 @@ async def del_holding(hid: str, user: dict = Depends(get_current_user)):
 
 @api.get("/investments/sips")
 async def list_sips(user: dict = Depends(get_current_user)):
-    rows = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
+    rows = await db.sips.find({"user_id": user["id"]}, PUBLIC).to_list(100)
     today = today_ist()
     for s in rows:
         months_run = sip_instalments(local_day(s.get("start_date")), today)
@@ -1799,11 +1915,8 @@ async def list_sips(user: dict = Depends(get_current_user)):
     return rows
 
 @api.post("/investments/sips")
-async def add_sip(body: SIPIn, user: dict = Depends(get_current_user)):
-    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "active": True, "created_at": now_iso()}
-    await db.sips.insert_one(doc)
-    doc.pop("_id", None)
-    return doc
+async def add_sip(body: SIPIn, user: dict = Depends(get_current_user), key: RetryKey = None):
+    return await _create_once("sips", user, key, body, {**body.model_dump(), "active": True})
 
 @api.patch("/investments/sips/{sid}")
 async def update_sip(sid: str, body: SIPUpdate, user: dict = Depends(get_current_user)):
@@ -1820,7 +1933,7 @@ async def del_sip(sid: str, user: dict = Depends(get_current_user)):
 @api.get("/investments/projection")
 async def projection(user: dict = Depends(get_current_user), years: int = Query(10, ge=1, le=50)):
     """Monthly compounding projection of all active SIPs combined."""
-    sips = await db.sips.find({"user_id": user["id"], "active": True}, {"_id": 0}).to_list(50)
+    sips = await db.sips.find({"user_id": user["id"], "active": True}, PUBLIC).to_list(50)
     total_monthly = sum(s["monthly_amount"] for s in sips)
     # weighted avg return
     weighted = sum(s["monthly_amount"] * s["expected_return"] for s in sips)
@@ -1857,9 +1970,9 @@ async def cashflow_predict(user: dict = Depends(get_current_user)):
     rows = await load_transactions(uid, today - timedelta(days=29), income=True)
     spending = [e for e in rows if e.get("type") != "income"]
     received = [e["amount"] for e in rows if e.get("type") == "income" and e["day"] <= today]
-    recurring = await db.recurring.find({"user_id": uid, "active": True}, {"_id": 0}).to_list(200)
-    debts = await db.debts.find({"user_id": uid}, {"_id": 0, "ops": 0}).to_list(50)
-    assets = await db.assets.find({"user_id": uid}, {"_id": 0}).to_list(100)
+    recurring = await db.recurring.find({"user_id": uid, "active": True}, PUBLIC).to_list(200)
+    debts = await db.debts.find({"user_id": uid}, PUBLIC).to_list(50)
+    assets = await db.assets.find({"user_id": uid}, PUBLIC).to_list(100)
     money = [a["value"] for a in assets if a.get("kind") in ("Bank", "Cash", "Savings")]
     _require_finite([e["amount"] for e in spending], received, money, [r["amount"] for r in recurring],
                     [(d["balance"], d.get("min_payment") or 0) for d in debts])
@@ -1869,32 +1982,36 @@ async def cashflow_predict(user: dict = Depends(get_current_user)):
     return result
 
 # ------------------ NUGPOINTS / REWARDS ------------------
+# Badges inside the app. Points have no cash value, and nothing here comes from another company.
 REWARDS_CATALOG = [
-    {"id": "amz-100", "brand": "Amazon", "title": "₹100 Amazon Voucher", "points": 500, "color": "orange"},
-    {"id": "bms-2", "brand": "BookMyShow", "title": "2 Movie Tickets", "points": 1200, "color": "coral"},
-    {"id": "starbucks", "brand": "Starbucks", "title": "Free Latte", "points": 300, "color": "green"},
-    {"id": "myntra-200", "brand": "Myntra", "title": "₹200 Fashion Voucher", "points": 800, "color": "blue"},
-    {"id": "irctc-500", "brand": "IRCTC", "title": "₹500 Travel Credit", "points": 2000, "color": "orange"},
-    {"id": "prem-1m", "brand": "Nugvio", "title": "1 Month Premium", "points": 1500, "color": "coral"},
+    {"id": "badge-starter", "title": "Steady Starter", "about": "You began. That's the hard part.", "points": 300, "color": "green"},
+    {"id": "badge-saver", "title": "Smart Saver", "about": "Putting money aside is a habit now.", "points": 500, "color": "blue"},
+    {"id": "badge-planner", "title": "Payday Planner", "about": "You look ahead before you spend.", "points": 800, "color": "orange"},
+    {"id": "badge-debt", "title": "Debt Crusher", "about": "Paying down what you owe, month after month.", "points": 1200, "color": "coral"},
+    {"id": "badge-pro", "title": "Money Pro", "about": "Consistent across saving, spending and learning.", "points": 2000, "color": "blue"},
 ]
 
 @api.get("/rewards")
 async def get_rewards(user: dict = Depends(get_current_user)):
     await _recover_ops(user["id"])
-    me_now = await db.users.find_one({"id": user["id"]}, {"nug_points": 1}) or {}
+    me_now = await db.users.find_one({"id": user["id"]}, {"nug_points": 1, "badges": 1}) or {}
     events = await db.nug_events.find({"user_id": user["id"]}, {"_id": 0}).sort("at", -1).to_list(20)
-    return {"points": me_now.get("nug_points", 0), "catalog": REWARDS_CATALOG, "history": events}
+    return {"points": me_now.get("nug_points", 0), "history": events,
+            "catalog": [{**r, "owned": r["id"] in me_now.get("badges", [])} for r in REWARDS_CATALOG]}
 
 @api.post("/rewards/redeem/{reward_id}")
 async def redeem(reward_id: str, user: dict = Depends(get_current_user)):
     reward = next((r for r in REWARDS_CATALOG if r["id"] == reward_id), None)
     if not reward:
         raise HTTPException(404, "Reward not found")
-    op = _op(user["id"], 0, {"kind": "redemption", "points": -reward["points"], "note": f"Redeemed {reward['title']}"})
-    # Check and deduct in one database step, so two taps can't spend the same points.
-    paid = await db.users.update_one({"id": user["id"], "nug_points": {"$gte": reward["points"]}},
-                                     {"$inc": {"nug_points": -reward["points"]}, "$push": {"ops": op}})
+    op = _op(user["id"], 0, {"kind": "redemption", "points": -reward["points"], "note": f"Unlocked badge: {reward['title']}"})
+    # Check and deduct in one database step, so two taps can't spend the same points. Each badge is paid
+    # for once, so a retry after a lost answer finds it already unlocked.
+    paid = await db.users.update_one({"id": user["id"], "nug_points": {"$gte": reward["points"]}, "badges": {"$ne": reward_id}},
+                                     {"$inc": {"nug_points": -reward["points"]}, "$push": {"ops": op, "badges": reward_id}})
     if not paid.modified_count:
+        if await db.users.find_one({"id": user["id"], "badges": reward_id}, {"_id": 1}):
+            return {"ok": True, "reward": reward, "already": True}
         raise HTTPException(400, "Not enough NugPoints")
     await _finish_op("users", {"id": user["id"]}, op)
     return {"ok": True, "reward": reward}
@@ -1923,7 +2040,7 @@ LESSONS = [
 
 @api.get("/lessons")
 async def list_lessons(user: dict = Depends(get_current_user)):
-    progress = await db.lesson_progress.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(100)
+    progress = await db.lesson_progress.find({"user_id": user["id"]}, PUBLIC).to_list(100)
     done_map = {p["lesson_id"]: p for p in progress}
     out = []
     total_xp = 0
@@ -1942,8 +2059,12 @@ async def complete_lesson(body: LessonCompleteIn, user: dict = Depends(get_curre
     pts = lesson["xp"] + (10 if body.score >= 80 else 0)
     op = _op(user["id"], pts, {"kind": "lesson", "points": pts, "note": f"Completed lesson: {lesson['title']}"})
     mine = {"user_id": user["id"], "lesson_id": body.lesson_id}
-    done = await db.lesson_progress.update_one(
-        mine, {"$setOnInsert": {"id": new_id(), "score": body.score, "completed_at": now_iso(), "ops": [op]}}, upsert=True)
+    try:            # the fixed _id lets only one of two requests at the same moment create the record
+        done = await db.lesson_progress.update_one(mine, {"$setOnInsert": {
+            "_id": f"{user['id']}:{lesson['id']}", "id": new_id(), "score": body.score, "completed_at": now_iso(),
+            "ops": [op]}}, upsert=True)
+    except DuplicateKeyError:
+        return {"already_completed": True}
     if done.upserted_id is None:
         return {"already_completed": True}
     await _finish_op("lesson_progress", mine, op)
@@ -2883,8 +3004,8 @@ def _goal_pace(g: dict):
 
 @api.get("/goals-autopilot")
 async def goals_autopilot(user: dict = Depends(get_current_user)):
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
-    sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    sips = await db.sips.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     sip_map = {s["id"]: s for s in sips}
     out = []
     for g in goals:
@@ -2919,9 +3040,11 @@ async def set_goal_autopilot(gid: str, body: GoalAutopilotIn, user: dict = Depen
     if body.monthly_commit is not None:
         updates["monthly_commit"] = body.monthly_commit
     if body.linked_sip_id is not None:
+        if body.linked_sip_id and not await db.sips.find_one({"id": body.linked_sip_id, "user_id": user["id"]}, {"_id": 1}):
+            raise HTTPException(404, "SIP not found")
         updates["linked_sip_id"] = body.linked_sip_id or None
     if updates:
-        await db.goals.update_one({"id": gid}, {"$set": updates})
+        await db.goals.update_one({"id": gid, "user_id": user["id"]}, {"$set": updates})
     return {"ok": True}
 
 # ------------------ EMERGENCY FUND ------------------
@@ -2938,7 +3061,7 @@ async def _emergency_stats(user: dict, months: int = 6):
     if monthly_essentials == 0:
         ym, _ = month_keys()
         monthly_essentials = sum(e["amount"] for e in exps if month_of(e) == ym)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     ef_goal = next((g for g in goals if "emergency" in g["title"].lower()), None)
     current = ef_goal.get("saved_amount", 0) if ef_goal else 0
     recommended = monthly_essentials * months
@@ -2965,14 +3088,11 @@ async def emergency_fund(user: dict = Depends(get_current_user), months: int = 6
 # ------------------ NET WORTH & ASSETS ------------------
 @api.get("/assets")
 async def list_assets(user: dict = Depends(get_current_user)):
-    return await db.assets.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
+    return await db.assets.find({"user_id": user["id"]}, PUBLIC).to_list(100)
 
 @api.post("/assets")
-async def add_asset(body: AssetIn, user: dict = Depends(get_current_user)):
-    doc = {"id": new_id(), "user_id": user["id"], **body.model_dump(), "created_at": now_iso()}
-    await db.assets.insert_one(doc)
-    doc.pop("_id", None)
-    return doc
+async def add_asset(body: AssetIn, user: dict = Depends(get_current_user), key: RetryKey = None):
+    return await _create_once("assets", user, key, body, {**body.model_dump()})
 
 @api.patch("/assets/{aid}")
 async def update_asset(aid: str, body: AssetUpdate, user: dict = Depends(get_current_user)):
@@ -2988,10 +3108,10 @@ async def del_asset(aid: str, user: dict = Depends(get_current_user)):
 
 @api.get("/networth")
 async def networth(user: dict = Depends(get_current_user)):
-    assets = await db.assets.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
-    holdings = await db.holdings.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    assets = await db.assets.find({"user_id": user["id"]}, PUBLIC).to_list(100)
+    holdings = await db.holdings.find({"user_id": user["id"]}, PUBLIC).to_list(100)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     invest_value = sum(h["units"] * h["current_price"] for h in holdings)
     goal_savings = sum(g.get("saved_amount", 0) for g in goals)
     auto_assets = []
@@ -3039,7 +3159,7 @@ async def smart_alerts(user: dict = Depends(get_current_user)):
         elif a["level"] == "warning":
             alerts.append({"id": a["id"], "level": "spending", "title": f"{a['category']} budget at {int(a['pct'])}%",
                            "message": a["message"], "route": "/app/budgets", "pct": a["pct"]})
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     for g in goals:
         pace = _goal_pace(g)
         if pace["status"] == "ahead" and pace["variance"] > 0.02 * g["target_amount"]:
@@ -3064,9 +3184,9 @@ async def action_center(user: dict = Depends(get_current_user)):
     ym, last_ym = month_keys()
     exps = await load_transactions(user["id"], (month_start() - timedelta(days=1)).replace(day=1))
     budgets = await db.budgets.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
-    sips = await db.sips.find({"user_id": user["id"]}, {"_id": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    sips = await db.sips.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     insights = []
 
     cur, prev = {}, {}
@@ -3178,7 +3298,7 @@ async def weekly_recap(user: dict = Depends(get_current_user)):
     month_spend_budgeted = sum(e["amount"] for e in exps if month_of(e) == ym and e["category"] in {b["category"] for b in budgets})
     budget_used_pct = round(month_spend_budgeted / total_limit * 100, 1) if total_limit else None
 
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     total_target = sum(g["target_amount"] for g in goals)
     goal_delta_pct = round(saved_week / total_target * 100, 1) if total_target else 0
 
@@ -3275,8 +3395,8 @@ async def allocate_money(user: dict = Depends(get_current_user),
     surplus = max(0.0, income_m - spend_m)
     amt = float(amount) if amount and amount > 0 else (round(surplus) if surplus >= 1000 else 10000.0)
 
-    debts = await db.debts.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
-    goals = await db.goals.find({"user_id": user["id"]}, {"_id": 0, "ops": 0}).to_list(50)
+    debts = await db.debts.find({"user_id": user["id"]}, PUBLIC).to_list(50)
+    goals = await db.goals.find({"user_id": user["id"]}, PUBLIC).to_list(50)
     ef = await _emergency_stats(user)
 
     weights, meta = {}, {}
@@ -3481,7 +3601,7 @@ async def seed_wealth_demo():
         for name, kind, val in [("HDFC Savings Account", "Bank", 42000), ("Cash in hand", "Cash", 2500)]:
             await db.assets.insert_one({"id": new_id(), "user_id": u["id"], "name": name, "kind": kind, "value": val, "created_at": now_iso()})
     if not await db.contributions.find_one({"user_id": u["id"]}):
-        goals = await db.goals.find({"user_id": u["id"]}, {"_id": 0, "ops": 0}).to_list(10)
+        goals = await db.goals.find({"user_id": u["id"]}, PUBLIC).to_list(10)
         for i, g in enumerate(goals[:2]):
             await db.contributions.insert_one({
                 "id": new_id(), "user_id": u["id"], "goal_id": g["id"], "goal_title": g["title"],
@@ -3500,7 +3620,6 @@ async def ensure_coach_indexes():
         [("user_id", 1), ("request_id", 1), ("role", 1)], unique=True,
         partialFilterExpression={"request_id": {"$exists": True}}, name="coach_request_once")
 
-@app.on_event("startup")
 async def startup():
     await db.users.create_index("email", unique=True)
     await db.expenses.create_index("user_id")
@@ -3509,6 +3628,14 @@ async def startup():
                                    partialFilterExpression={"import_key": {"$exists": True}}, name="import_once")
     await db.expenses.create_index([("user_id", 1), ("cycle_key", 1)], unique=True,
                                    partialFilterExpression={"cycle_key": {"$exists": True}}, name="recurring_once")
+    for name in ("expenses", "goals", "debts", "recurring", "holdings", "sips", "assets"):
+        await db[name].create_index([("user_id", 1), ("request_id", 1)], unique=True,
+                                    partialFilterExpression={"request_id": {"$exists": True}}, name="request_once")
+    for name in ("holdings", "sips", "assets", "contributions", "debt_payments", "lesson_progress"):
+        await db[name].create_index("user_id")
+    await db.nug_events.create_index([("user_id", 1), ("at", -1)])
+    await db.health_snapshots.create_index([("user_id", 1), ("date", -1)])
+    await db.user_sessions.create_index("session_token")
     await db.users.create_index("id")
     await create_email_indexes(db)
     await db.goals.create_index("user_id")
@@ -3526,7 +3653,6 @@ async def startup():
     await seed_investments_demo()
     await seed_wealth_demo()
 
-@app.on_event("shutdown")
 async def shutdown():
     client.close()
 
@@ -3534,8 +3660,19 @@ async def shutdown():
 async def root():
     return {"app": "Nugvio", "tagline": "Nudge The Youth", "status": "ok"}
 
+@api.get("/health")
+async def health():
+    """For monitoring: is the database answering too?"""
+    try:
+        await asyncio.wait_for(db.users.find_one({}, {"_id": 1}), timeout=5)
+    except Exception as e:
+        logging.error("Health check: the database isn't answering (%s)", type(e).__name__)
+        raise HTTPException(503, "The database isn't answering")
+    return {"status": "ok"}
+
 app.include_router(api)
 
+app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,

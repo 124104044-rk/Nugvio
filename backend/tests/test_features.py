@@ -163,7 +163,7 @@ def test_rewards_learn_and_profile(app):
     assert app.get("/auth/me")["has_password"] is True
     assert app.post("/lessons/complete", lesson_id="l1", score=100) == {"earned_points": 30}
     assert app.post("/lessons/complete", lesson_id="l1", score=100) == {"already_completed": True}
-    app.post("/rewards/redeem/amz-100", 400)
+    app.post("/rewards/redeem/badge-saver", 400)
 
 
 def test_emergency_target_for_a_new_user_is_not_divided_by_three(app):
@@ -337,8 +337,8 @@ async def nothing(db):
 
 def test_race_redeem_cannot_overspend(app, race):
     async def points(db): return (await db.users.find_one({"id": app.uid}))["nug_points"]
-    codes, left = race(nothing, ("POST", "/api/rewards/redeem/amz-100"), points)
-    assert codes.count(200) == 1 and left == 100
+    codes, left = race(nothing, ("POST", "/api/rewards/redeem/badge-saver"), points)
+    assert codes == [200] * 8 and left == 100        # a badge is paid for once; the other seven find it unlocked
 
 
 def test_race_goal_contributions_all_count(app, race):

@@ -92,7 +92,7 @@ def totals(app):  # noqa: F811
 ACTIONS = {
     "goal": ("/goals/g/contribute", {"amount": 500}, (1005, 5, 1, 0)),
     "debt": ("/debts/d/pay", {"amount": 500}, (1005, 5, 0, 1)),
-    "redeem": ("/rewards/redeem/starbucks", {}, (700, -300, 0, 0)),
+    "redeem": ("/rewards/redeem/badge-starter", {}, (700, -300, 0, 0)),
     "lesson": ("/lessons/complete", {"lesson_id": "l1", "score": 100}, (1030, 30, 0, 0)),
     "checkin": ("/checkin", {}, (1010, 10, 0, 0)),
 }

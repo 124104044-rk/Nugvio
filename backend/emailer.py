@@ -122,12 +122,17 @@ def message(kind: str, code: str = "") -> tuple:
             "If you didn't ask for this, ignore it. Your password stays the same.")),
         "verify": ("Confirm your email for NugVio", _code_text(
             "confirm this email address", code,
-            "If you didn't ask for this, don't share the code: someone may have used your address for their account. "
-            "You can take it over with \"Forgot password\" on the NugVio login page.")),
+            "If you didn't ask for this, don't share the code: someone may have used your address for their account.")),
         "exists": ("You already have a NugVio account",
                    "Someone, probably you, tried to create a NugVio account with this email. You already have one.\n\n"
                    "Log in as usual, or choose \"Forgot password\" on the login page.\n\n"
                    "If it wasn't you, there is nothing to do.\n\nNugVio"),
+        "unconfirmed": ("About your NugVio account",
+                        "Someone, probably you, asked NugVio about an account with this email. The account exists, but this "
+                        "email was never confirmed for it. To protect whoever owns its financial data, we can't reset its "
+                        "password by email.\n\nIf it is yours, log in with its password, then confirm your email in Settings. "
+                        "If you signed up with someone else's help, ask them for the password.\n\n"
+                        "If it isn't yours, there is nothing to do: nobody was given access to your email.\n\nNugVio"),
         "google": ("How to log in to NugVio",
                    "Someone, probably you, asked to reset the NugVio password for this email. Your account has no "
                    "password, because you created it with Google.\n\nChoose \"Continue with Google\" on the login page.\n\n"

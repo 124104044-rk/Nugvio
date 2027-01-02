@@ -3,6 +3,7 @@
 Runs against an in-memory Mongo (mongomock-motor), so it needs no live backend:
     cd backend && python -m pytest tests/test_auth_startup.py -q
 """
+import contextlib
 import importlib
 import os
 import sys
@@ -38,7 +39,11 @@ def _load_server(cors_origins):
     sys.modules.pop("server", None)
     server = importlib.import_module("server")
     server.db = AsyncMongoMockClient()["nugvio_test"]
-    server.app.router.on_startup.clear()  # skip demo seeding against a real DB
+
+    @contextlib.asynccontextmanager
+    async def no_startup(_app):           # skip demo seeding against a real DB
+        yield
+    server.app.router.lifespan_context = no_startup
     return server
 
 

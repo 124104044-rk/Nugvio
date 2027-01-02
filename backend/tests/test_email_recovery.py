@@ -50,7 +50,12 @@ def box(app, monkeypatch):  # noqa: F811
         return out
     out.wait = wait
     out.code = lambda: code_in(wait()[-1][2])
+    confirm(app)        # the usual case; the "older accounts" tests undo it
     return out
+
+
+def confirm(app, email="t@x.in", yes=True):  # noqa: F811
+    app.db(app.server.db.users.update_one({"email": email}, {"$set" if yes else "$unset": {"email_verified_at": "2026-01-01"}}))
 
 
 def signup(app, email, pw=PW, name="N"):  # noqa: F811
@@ -149,7 +154,7 @@ def test_reset_changes_password_ends_sessions_and_notifies(app, box):  # noqa: F
     box.later(61)
     t = forgot(app)
     r = app.post("/auth/password/reset", ticket=t, code=box.code(), new_password=NEW)
-    assert r == {"ok": True, "google_linked": False, "unconfirmed_before": True}
+    assert r == {"ok": True, "google_linked": False}
     for h in (app.h["Authorization"], f"Bearer {other}", "Bearer g-old"):
         app.get("/auth/me", 401, h={"Authorization": h})
     app.post("/auth/password/reset", 400, ticket=first, code=first_code, new_password=PW)      # older code
@@ -216,7 +221,9 @@ def test_code_works_for_its_own_purpose_only(app, box):  # noqa: F811
     app.post("/auth/register/verify", 400, ticket=t, code=code)
     app.post("/account/email/verify", 400, ticket=t, code=code)
     box.later(61)
+    confirm(app, yes=False)
     v = app.post("/account/email/code")["ticket"]
+    confirm(app)
     app.post("/auth/password/reset", 400, ticket=v, code=box.code(), new_password=NEW)
 
 
@@ -274,6 +281,7 @@ def test_recovery_alone_or_a_foreign_proof_does_not_connect_google(app, box, mon
 # ---------- older accounts ----------
 
 def test_older_account_keeps_working_and_can_confirm(app, box):  # noqa: F811
+    confirm(app, yes=False)
     assert app.get("/auth/me")["can_confirm_email"] is True
     app.post("/auth/login", email="t@x.in", password=PW)
     t = app.post("/account/email/code")["ticket"]
@@ -284,10 +292,47 @@ def test_older_account_keeps_working_and_can_confirm(app, box):  # noqa: F811
     app.post("/account/email/code", 400)
 
 
+def test_mailbox_owner_never_gets_an_unconfirmed_account(app, box, monkeypatch):  # noqa: F811
+    """Someone may have registered with another person's address. Reading that mailbox must not open the account."""
+    confirm(app, yes=False)
+    app.post("/expenses", description="Private", amount=99)
+    before = user(app)
+    t = forgot(app)
+    to, subject, text = box.wait()[-1][:3]
+    assert to == "t@x.in" and subject == "About your NugVio account" and not re.search(r"\d{4} \d{4}", text)
+    for code in ("12345678", "00000000"):
+        app.post("/auth/password/reset", 400, ticket=t, code=code, new_password=NEW)
+    google(app, monkeypatch, "t@x.in")                                # the real mailbox owner has Google too
+    assert google_login(app).status_code == 409
+    assert user(app) == before and len(app.get("/expenses")) == 1     # the account's own user notices nothing
+    box.later(61)
+    app.post("/auth/register", 202, name="N", email="t@x.in", password=NEW)
+    assert box.wait()[-1][1] == "About your NugVio account" and user(app) == before
+
+
+def test_account_that_lost_its_confirmation_meanwhile_is_not_reset(app, box):  # noqa: F811
+    """The rule is checked again in the step that changes the password, not only when the code is sent."""
+    t, code = forgot(app), box.code()
+    confirm(app, yes=False)
+    app.post("/auth/password/reset", 400, ticket=t, code=code, new_password=NEW)
+    app.post("/auth/login", email="t@x.in", password=PW)
+
+
+def test_confirming_first_makes_recovery_available(app, box):  # noqa: F811
+    confirm(app, yes=False)
+    t = app.post("/account/email/code")["ticket"]
+    app.post("/account/email/verify", ticket=t, code=box.code())
+    box.later(61)
+    t = forgot(app)
+    app.post("/auth/password/reset", ticket=t, code=box.code(), new_password=NEW)
+    app.post("/auth/login", email="t@x.in", password=NEW)
+
+
 def test_confirm_code_of_another_user_is_refused(app, box, monkeypatch):  # noqa: F811
     with monkeypatch.context() as m:
         m.setattr(app.server, "mailer", None)
         h2, _ = app.register("o@x.in")
+    confirm(app, yes=False)
     t, code = app.post("/account/email/code")["ticket"], box.code()
     app.call("POST", "/account/email/verify", 400, h=h2, json={"ticket": t, "code": code})
     assert "email_verified_at" not in user(app, "o@x.in") and "email_verified_at" not in user(app)
@@ -540,6 +585,7 @@ def test_signup_and_reset_through_the_real_resend_code(app, monkeypatch):  # noq
             time.sleep(0.005)
         assert len(inbox) == n
         return inbox[-1]
+    confirm(app)
     t = signup(app, "new@x.in")
     first = latest(1)
     assert set(first) == {"from", "to", "subject", "text"} and first["from"] == "NugVio <no-reply@n.in>" and first["to"] == ["new@x.in"]

@@ -12,14 +12,14 @@ def website_calls():
         if "__tests__" in f.parts:
             continue
         text = f.read_text()
-        for method, path in re.findall(r"""api\.(get|post|patch|delete)\(\s*["'`]([^"'`]+)""", text):
-            yield f.name, method.upper(), path
+        for method, path in re.findall(r"""\b(get|postOnce|post|patch|delete)\(\s*["'`](/[^"'`]+)""", text):
+            yield f.name, "POST" if method == "postOnce" else method.upper(), path
         for path in re.findall(r"""useLoad\(\s*["'`]([^"'`]+)""", text):
             yield f.name, "GET", path
 
 
 def test_every_call_from_the_website_has_a_route(app):  # noqa: F811
-    routes = [(m, r.path_regex) for r in app.server.app.routes for m in getattr(r, "methods", None) or ()]
+    routes = [(m, r.path_regex) for r in app.server.api.routes for m in getattr(r, "methods", None) or ()]
     calls = set(website_calls())
     assert len(calls) > 40                                    # the search itself still works
     missing = [c for c in calls
